@@ -15,6 +15,8 @@
 	import type { CommentSearchHit } from '$lib/restaurants/comment-search';
 
 	interface Props {
+		phoneArea?: boolean;
+		areaSearchSlugs?: ReadonlySet<string> | null;
 		restaurants: Restaurant[];
 		cuisineNames: string[];
 		cityNames: string[];
@@ -29,7 +31,7 @@
 		| { kind: 'filter'; match: FilterMatch; id: 'search-option-filter' }
 		| { kind: 'restaurant'; restaurant: Restaurant; id: string; quote?: string };
 
-	let { restaurants, cuisineNames, cityNames, commentMatches = [], commentQuery = '', commentSearchStatus = 'idle', commentLimitReached = false }: Props = $props();
+	let { phoneArea = false, areaSearchSlugs = null, restaurants, cuisineNames, cityNames, commentMatches = [], commentQuery = '', commentSearchStatus = 'idle', commentLimitReached = false }: Props = $props();
 
 	let inputEl: HTMLInputElement | undefined = $state();
 	let showDropdown = $state(false);
@@ -60,7 +62,9 @@
 	let results = $derived.by(() => {
 		if (!fuseRequested || !queryTrimmed) return [] as FuseResult<SearchableRestaurant>[];
 		const fuse = getCachedRestaurantFuse(restaurants);
-		return rankSearchResults(fuse.search(queryTrimmed), queryTrimmed).slice(0, 10);
+		const found = fuse.search(queryTrimmed);
+		const scoped = areaSearchSlugs ? found.filter(({ item }) => areaSearchSlugs.has(item.slug)) : found;
+		return rankSearchResults(scoped, queryTrimmed).slice(0, 10);
 	});
 
 	let filterMatch = $derived.by(() =>
@@ -96,7 +100,7 @@
 			const seen = new Set(list.filter((option) => option.kind === 'restaurant').map((option) => option.restaurant.slug));
 			for (const match of commentMatches.slice(0, 10)) {
 				const restaurant = restaurants.find((row) => row.slug === match.slug);
-				if (!restaurant || seen.has(match.slug)) continue;
+				if (!restaurant || seen.has(match.slug) || (areaSearchSlugs && !areaSearchSlugs.has(match.slug))) continue;
 				seen.add(match.slug);
 				list.push({ kind: 'restaurant', restaurant, id: `search-option-${match.slug}`, quote: match.quote });
 			}
@@ -121,12 +125,12 @@
 	);
 
 	const SEARCH_PLACEHOLDER_FULL = 'Search restaurants, cuisines, or cities...';
-	const SEARCH_PLACEHOLDER_NARROW = 'Search restaurants or cities...';
-	const NARROW_SEARCH_MQ = '(max-width: 369px)';
+	const SEARCH_PLACEHOLDER_NARROW = 'Search places';
+	const NARROW_SEARCH_MQ = '(max-width: 560px)';
 
 	let narrowSearch = $state(false);
 	let searchPlaceholder = $derived(
-		narrowSearch ? SEARCH_PLACEHOLDER_NARROW : SEARCH_PLACEHOLDER_FULL
+		phoneArea ? 'Search this area' : narrowSearch ? SEARCH_PLACEHOLDER_NARROW : SEARCH_PLACEHOLDER_FULL
 	);
 
 	$effect(() => {
@@ -270,6 +274,7 @@
 			<button
 				class="clear-btn"
 				aria-label="Clear search"
+				title="Clear search"
 				onclick={() => {
 					appState.searchQuery = '';
 					showDropdown = false;

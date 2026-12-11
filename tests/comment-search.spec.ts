@@ -15,7 +15,7 @@ test('comment API finds a quoted attribute and rejects a spelling near-miss', as
 
 test('comment matches appear as labelled escaped quotes and obey the city filter', async ({ page }) => {
 	await page.goto('/');
-	const search = page.getByRole('combobox');
+	const search = page.getByRole('combobox', { name: /search restaurants/i });
 	await search.fill('tonkotsu');
 	const row = page.locator('#restaurant-ramen-house');
 	await expect(row).toBeVisible();
@@ -31,14 +31,21 @@ test('comment matches appear as labelled escaped quotes and obey the city filter
 	} else {
 		// Phones: the Cuisine/City/Recency/Subreddit dropdowns live in the Filters sheet.
 		await page.getByRole('button', { name: /^Filters/ }).click();
-		const sheet = page.getByRole('dialog', { name: 'Filters' });
+		const sheet = page.locator('dialog.filters-sheet');
+		await sheet.getByRole('button', { name: 'City Any' }).click();
 		await sheet.getByRole('option', { name: /^Santa Ana/ }).click();
 		await sheet.getByRole('button', { name: /^Show/ }).click();
 	}
 	await search.click();
 	await search.fill('tonkotsu');
 	await expect(page.locator('.row')).toHaveCount(0);
-	await page.getByRole('button', { name: 'Remove Santa Ana filter' }).click();
+	if (await cityTrigger.isVisible()) {
+		await page.getByRole('button', { name: 'Remove Santa Ana filter' }).click();
+	} else {
+		await page.getByRole('button', { name: /^Filters/ }).click();
+		await page.getByRole('button', { name: 'Reset', exact: true }).click();
+		await page.getByRole('button', { name: 'Close filters' }).click();
+	}
 	await expect(row).toBeVisible();
 	await search.fill('');
 	await expect(page.locator('.comment-match')).toHaveCount(0);
@@ -48,7 +55,7 @@ test('comment matches appear as labelled escaped quotes and obey the city filter
 test('a failed comment lookup keeps name hits visible and reports partial search', async ({ page }) => {
 	await page.route('**/api/search?*', (route) => route.fulfill({ status: 503 }));
 	await page.goto('/');
-	await page.getByRole('combobox').fill('Ramen');
+	await page.getByRole('combobox', { name: /search restaurants/i }).fill('Ramen');
 	await expect(page.locator('#restaurant-ramen-house')).toBeVisible();
 	await expect(page.getByRole('status').filter({ hasText: 'Comment search unavailable' })).toBeVisible();
 });

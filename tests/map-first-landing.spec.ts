@@ -20,29 +20,30 @@ test('a phone lands on the map with the list in the sheet and nothing focused', 
 	await expect(page.locator('dialog.map-pane')).toHaveAttribute('open', '');
 	await expect(page.locator('.leaflet-container')).toBeVisible();
 	await expect(page.locator('.controls-bar.over-map')).toBeVisible();
-	await expect(page.getByRole('button', { name: 'Close map' })).toBeVisible();
-	await expect(page.locator('.map-fab')).toBeHidden();
+	await expect(page.getByRole('button', { name: 'List', exact: true })).toBeVisible();
+	await expect(page.getByRole('button', { name: 'Open map', exact: true })).toHaveCount(0);
 	await expect(page.locator('.sheet-summary')).toContainText('in this area');
 	// Opening on load must not pull focus onto a button or scroll the page.
 	expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
 	expect(await page.evaluate(() => window.scrollY)).toBe(0);
 	// The sheet starts at peek, so most of the screen is map.
-	const sheet = await page.locator('.list-pane.sheet').boundingBox();
-	expect(sheet!.height).toBeLessThan(844 * 0.45);
+	const sheet = await page.locator('.sheet-header').boundingBox();
+	expect(sheet!.y).toBeGreaterThan(844 * 0.55);
 });
 
-test('Full list leaves the map for the whole list, hero and footer, and the choice survives a reload', async ({ page }, info) => {
+test('List shows results for the map area and the view choice survives a reload', async ({ page }, info) => {
 	test.skip(!isPhone(info.project.name), 'Phone viewport only');
 	await landOn(page);
 
-	const fullList = page.getByRole('button', { name: 'Full list' });
+	await expect(page.locator('.leaflet-marker-icon').first()).toBeVisible();
+	const fullList = page.getByRole('button', { name: 'List', exact: true });
 	expect((await fullList.boundingBox())!.height).toBeGreaterThanOrEqual(44);
 	await fullList.click();
 
 	await expect(page.locator('.list-pane.sheet')).toHaveCount(0);
-	await expect(page.locator('h1')).toBeVisible();
+	await expect(page.locator('.result-count')).toContainText('in this area');
 	await expect(page.locator('.row[id^="restaurant-"]').first()).toBeVisible();
-	await expect(page.locator('.map-fab')).toBeVisible();
+	await expect(page.locator('.phone-view-bar')).toBeVisible();
 	await expect(page.locator('.list-scroll .site-footer')).toBeAttached();
 
 	// The visitor chose the list, so a reload keeps it.
@@ -60,7 +61,7 @@ test('Full list leaves the map for the whole list, hero and footer, and the choi
 test('the list view runs to the bottom of the screen and ends with the footer links', async ({ page }, info) => {
 	test.skip(!isPhone(info.project.name), 'Phone viewport only');
 	await landOn(page);
-	await page.getByRole('button', { name: 'Full list' }).click();
+	await page.getByRole('button', { name: 'List', exact: true }).click();
 	const scroller = page.locator('.list-scroll');
 	await expect(scroller).toBeVisible();
 
@@ -77,7 +78,7 @@ test('the list view runs to the bottom of the screen and ends with the footer li
 	const about = scroller.getByRole('link', { name: /About, sources and removal requests/ });
 	await expect(about).toBeVisible();
 	const aboutBox = (await about.boundingBox())!;
-	const fab = (await page.locator('.map-fab').boundingBox())!;
+	const fab = (await page.locator('.phone-view-bar').boundingBox())!;
 	expect(aboutBox.y + aboutBox.height).toBeLessThanOrEqual(fab.y);
 	await expect(scroller.getByRole('link', { name: 'Browse cities and cuisines' })).toBeVisible();
 });
@@ -98,13 +99,13 @@ test('returning to phone width after a breakpoint round trip reopens the map', a
 	await expect(page.locator('.list-pane.sheet')).toBeVisible();
 
 	// A visitor who chose the list is not pulled back to the map by the same round trip.
-	await page.getByRole('button', { name: 'Full list' }).click();
+	await page.getByRole('button', { name: 'List', exact: true }).click();
 	await page.setViewportSize({ width: 1024, height: 768 });
 	await page.setViewportSize({ width: 768, height: 1000 });
 	await expect(page.locator('.list-pane.sheet')).toHaveCount(0);
 });
 
-test('Escape and Close map both reach a list view that can reopen the map', async ({ page }, info) => {
+test('Escape and List both reach a list view that can reopen the map', async ({ page }, info) => {
 	test.skip(!isPhone(info.project.name), 'Phone viewport only');
 	await landOn(page);
 
@@ -114,35 +115,30 @@ test('Escape and Close map both reach a list view that can reopen the map', asyn
 
 	await page.getByRole('button', { name: 'Open map', exact: true }).click();
 	await expect(page.locator('.list-pane.sheet')).toBeVisible();
-	await page.getByRole('button', { name: 'Close map' }).click();
+	await page.getByRole('button', { name: 'List', exact: true }).click();
 	await expect(page.locator('.list-pane.sheet')).toHaveCount(0);
-	await expect(page.locator('h1')).toBeVisible();
+	await expect(page.locator('.result-count')).toContainText('in this area');
 });
 
-test('deep links land on the map with their filters, and a shared restaurant lifts the sheet', async ({ page }, info) => {
+test('deep links land on the map with their filters and show the shared restaurant', async ({ page }, info) => {
 	test.skip(!isPhone(info.project.name), 'Phone viewport only');
 	await landOn(page, '/?city=Santa%20Ana');
-	await expect(page.locator('.controls-bar.over-map')).toContainText('Santa Ana');
+	await expect(page.locator('.row-name').first()).toHaveText('La Taco Spot');
 	expect(new URL(page.url()).searchParams.get('city')).toBe('Santa Ana');
 
-	const peek = (await page.locator('.list-pane.sheet').boundingBox())!.height;
-	const slug = await page.locator('.row[id^="restaurant-"]').first().getAttribute('id');
-	await landOn(page, `/?restaurant=${slug!.replace('restaurant-', '')}`);
-	await expect(page.locator(`#${slug}`)).toHaveClass(/expanded/);
-	await expect
-		.poll(async () => (await page.locator('.list-pane.sheet').boundingBox())!.height)
-		.toBeGreaterThan(peek);
+	await landOn(page, '/?restaurant=la-taco-spot');
+	await expect(page.locator('#restaurant-la-taco-spot')).toHaveClass(/expanded/);
+
 });
 
-test('320x568 keeps the chips, Close map, Full list and the sheet on screen', async ({ page }, info) => {
+test('320x568 keeps the toolbar, List switch and drawer on screen', async ({ page }, info) => {
 	test.skip(!isPhone(info.project.name), 'Phone viewport only');
 	await landOn(page, '/', { width: 320, height: 568 });
 
 	for (const locator of [
 		page.locator('.controls-bar.over-map'),
-		page.getByRole('button', { name: 'Close map' }),
-		page.getByRole('button', { name: 'Full list' }),
-		page.locator('.list-pane.sheet')
+		page.getByRole('button', { name: 'List', exact: true }),
+		page.locator('.sheet-header')
 	]) {
 		const box = (await locator.boundingBox())!;
 		expect(box.x).toBeGreaterThanOrEqual(0);

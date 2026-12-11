@@ -44,7 +44,7 @@ test('390px chrome leaves room for restaurant results', async ({ page }, testInf
 	expect(metrics.mapRight).toBeLessThanOrEqual(metrics.vw + 1);
 });
 
-test('320px toolbar is one row that signals any hidden controls and keeps Map and the count in view', async ({ page }, testInfo) => {
+test('320px toolbar fits Filters, Map and the result count', async ({ page }, testInfo) => {
 	test.skip(!/Mobile Chrome|iPhone WebKit/.test(testInfo.project.name), 'Mobile viewport only');
 	test.setTimeout(60_000);
 	await page.setViewportSize({ width: 320, height: 568 });
@@ -57,12 +57,12 @@ test('320px toolbar is one row that signals any hidden controls and keeps Map an
 		const triggers = [...document.querySelectorAll('.filter-row .dropdown-trigger')].filter(
 			(el) => el.getClientRects().length > 0
 		);
-		const nearMe = triggers.find((el) => el.textContent?.trim().startsWith('Near me'));
+		const filter = triggers.find((el) => el.textContent?.trim().startsWith('Filters'));
 		const mapBtn = document.querySelector('.mobile-map-trigger');
 		const count = document.querySelector('.result-count');
-		if (!row || !nearMe || !mapBtn || !count) throw new Error('Missing filter chrome');
+		if (!row || !filter || !mapBtn || !count) throw new Error('Missing filter chrome');
 		const rowBox = row.getBoundingClientRect();
-		const nearBox = nearMe.getBoundingClientRect();
+		const nearBox = filter.getBoundingClientRect();
 		const mapBox = mapBtn.getBoundingClientRect();
 		const countBox = count.getBoundingClientRect();
 		const tops = triggers.map((el) => Math.round(el.getBoundingClientRect().top));
@@ -96,7 +96,7 @@ test('320px toolbar is one row that signals any hidden controls and keeps Map an
 async function openFiltersSheet(page: import('@playwright/test').Page) {
 	const trigger = page.getByRole('button', { name: /^Filters/ });
 	await expect(trigger).toBeVisible({ timeout: 30_000 });
-	const sheet = page.getByRole('dialog', { name: 'Filters' });
+	const sheet = page.locator('dialog.filters-sheet');
 	// A click before hydration is lost, so retry until the sheet opens.
 	await expect(async () => {
 		if (!(await sheet.isVisible())) await trigger.click({ timeout: 2_000 });
@@ -111,6 +111,7 @@ test('320px Filters sheet stays inside the viewport and keeps its apply button r
 	await page.setViewportSize({ width: 320, height: 568 });
 	await page.goto('/');
 	const sheet = await openFiltersSheet(page);
+	await sheet.getByRole('button', { name: 'Cuisine Any' }).click();
 
 	const metrics = await sheet.evaluate((el) => {
 		const rect = el.getBoundingClientRect();
@@ -146,6 +147,7 @@ test('320px Filters sheet reaches the recency slider and Reset by scrolling its 
 	await page.setViewportSize({ width: 320, height: 568 });
 	await page.goto('/');
 	const sheet = await openFiltersSheet(page);
+	await sheet.getByRole('button', { name: 'Recency Any' }).click();
 
 	const slider = sheet.locator('.slider');
 	await slider.scrollIntoViewIfNeeded();
@@ -247,7 +249,7 @@ test('320px search placeholder fits without clipping', async ({ page }, testInfo
 		};
 	});
 
-	expect(metrics.placeholder).toBe('Search restaurants or cities...');
+	expect(metrics.placeholder).toBe('Search places');
 	expect(metrics.ariaLabel).toBe('Search restaurants, cuisines, or cities');
 	expect(metrics.clips).toBe(false);
 	expect(metrics.overflowPx).toBeLessThanOrEqual(0);
@@ -298,10 +300,11 @@ test('320px Filters sheet applies a cuisine, then Show closes it so a result row
 	await page.goto('/');
 	const sheet = await openFiltersSheet(page);
 
+	await sheet.getByRole('button', { name: 'Cuisine Any' }).click();
 	await sheet.getByRole('listbox', { name: 'Filter by cuisine' }).locator('.dropdown-item').first().click();
 	await expect(page.getByRole('button', { name: /^Filters/ })).toContainText('1');
 	await sheet.getByRole('button', { name: /^Show/ }).click();
-	await expect(page.getByRole('dialog', { name: 'Filters' })).toBeHidden();
+	await expect(page.locator('dialog.filters-sheet')).toBeHidden();
 
 	const row = page.locator('.row-toggle').first();
 	await expect(row).toBeVisible();
@@ -318,7 +321,7 @@ test('the Filters sheet closes when the window grows to the desktop layout', asy
 	await expect(sheet).toBeVisible();
 
 	await page.setViewportSize({ width: 1280, height: 800 });
-	await expect(page.getByRole('dialog', { name: 'Filters' })).toBeHidden();
+	await expect(page.locator('dialog.filters-sheet')).toBeHidden();
 	// The desktop dropdowns are back and the page is not stuck behind a modal.
 	await page.getByRole('button', { name: 'Cuisine', exact: true }).click();
 	await expect(page.getByRole('listbox', { name: 'Filter by cuisine' })).toBeVisible();

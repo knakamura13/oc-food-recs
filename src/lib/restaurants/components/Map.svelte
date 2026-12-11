@@ -2,7 +2,7 @@
 	import { requestUserLocation } from '$lib/restaurants/location';
 	import { onMount, untrack } from 'svelte';
 	import { SEARCH_DEBOUNCE_MS, scheduleDebounced } from '$lib/debounce';
-	import { coordsForFitBounds, fitCorners, type MapViewBounds } from '$lib/restaurants/explorer-bounds';
+	import { coordsForFitBounds, fitCorners, restaurantsInBounds, type MapViewBounds } from '$lib/restaurants/explorer-bounds';
 	import type { Restaurant } from '$lib/restaurants/types';
 	import { appState, isUnmappedRestaurant } from '$lib/restaurants/stores.svelte';
 
@@ -20,6 +20,10 @@
 		onBoundsChange?: (bounds: MapViewBounds, detail: { selectionMoved: boolean }) => void;
 		/** Space covered by floating chrome; fits keep pins out from under it. */
 		insets?: { top: number; bottom: number };
+		onPinSelect?: (slug: string) => void;
+		mapInitialized?: boolean;
+		/** The full active map area is kept at its original Leaflet zoom as the drawer scales it. */
+		phoneMap?: { width: number; height: number; minScale: number; scale: number };
 		/**
 		 * The strip of the viewport (y coordinates, in px) that is never covered by chrome. The
 		 * emitted bounds are limited to it so places hidden under the chips or the list sheet
@@ -28,7 +32,7 @@
 		visibleBand?: { top: number; bottom: number };
 	}
 
-	let { restaurants, mapExpanded = false, onBoundsChange, insets, visibleBand }: Props = $props();
+	let { restaurants, mapExpanded = false, onBoundsChange, insets, visibleBand, phoneMap, onPinSelect, mapInitialized = $bindable(false) }: Props = $props();
 
 	const BOUNDS_EMIT_DELAY_MS = 150;
 	let boundsEmitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -56,28 +60,39 @@
 			const selectionMoved = boundsAfterSelectionMove;
 			boundsAfterSelectionMove = false;
 			if (destroyed || !leafletMap || !mapExpanded) return;
-			const view = leafletMap.getBounds();
-			let north = view.getNorth();
-			let south = view.getSouth();
-			if (visibleBand && mapContainer) {
-				// Latitude is not linear in pixels (Web Mercator), so convert the band's edges.
-				const rect = mapContainer.getBoundingClientRect();
-				const top = Math.min(Math.max(visibleBand.top - rect.top, 0), rect.height);
-				const bottom = Math.min(Math.max(visibleBand.bottom - rect.top, 0), rect.height);
-				if (bottom > top) {
-					north = leafletMap.containerPointToLatLng([0, top]).lat;
-					south = leafletMap.containerPointToLatLng([rect.width, bottom]).lat;
-				}
-			}
-			onBoundsChange?.(
-				{ south, west: view.getWest(), north, east: view.getEast() },
-				{ selectionMoved }
-			);
+			const bounds = readBounds();
+			if (bounds) onBoundsChange?.(bounds, { selectionMoved });
 		}, BOUNDS_EMIT_DELAY_MS);
+	}
+
+	export function readBounds(): MapViewBounds | null {
+		if (!leafletMap || !mapInitialized) return null;
+		if (phoneMap) {
+			const size = leafletMap.getSize();
+			const left = (size.x - phoneMap.width) / 2;
+			const nw = leafletMap.containerPointToLatLng([left, 0]);
+			const se = leafletMap.containerPointToLatLng([size.x - left, size.y]);
+			return { north: nw.lat, west: nw.lng, south: se.lat, east: se.lng };
+		}
+		const view = leafletMap.getBounds();
+		let north = view.getNorth();
+		let south = view.getSouth();
+		if (visibleBand && mapContainer) {
+			// Latitude is not linear in pixels (Web Mercator), so convert the band's edges.
+			const rect = mapContainer.getBoundingClientRect();
+			const top = Math.min(Math.max(visibleBand.top - rect.top, 0), rect.height);
+			const bottom = Math.min(Math.max(visibleBand.bottom - rect.top, 0), rect.height);
+			if (bottom > top) {
+				north = leafletMap.containerPointToLatLng([0, top]).lat;
+				south = leafletMap.containerPointToLatLng([rect.width, bottom]).lat;
+			}
+		}
+		return { south, west: view.getWest(), north, east: view.getEast() };
 	}
 
 	/** fitBounds padding: the usual margin, or margins that clear the chips and list sheet. */
 	function fitPadding() {
+		if (phoneMap) return { padding: [30 + (leafletMap.getSize().x - phoneMap.width) / 2, 24] };
 		return insets
 			? { paddingTopLeft: [30, 30 + insets.top], paddingBottomRight: [30, 30 + insets.bottom] }
 			: { padding: [30, 30] };
@@ -92,6 +107,10 @@
 	/** Center and zoom that put a restaurant in view; under the sheet, between chips and sheet. */
 	function focusView(lat: number, lng: number): { center: any; zoom: number } {
 		const maxZoom = leafletMap.getMaxZoom();
+		if (phoneMap) return {
+			center: [lat, lng],
+			zoom: Math.min(Math.max(leafletMap.getZoom(), SHEET_FOCUS_ZOOM), maxZoom)
+		};
 		if (!insets) return { center: [lat, lng], zoom: maxZoom };
 		const zoom = Math.min(Math.max(leafletMap.getZoom(), SHEET_FOCUS_ZOOM), maxZoom);
 		// Shift the map center south so the pin lands mid-way down the uncovered band.
@@ -103,7 +122,6 @@
 	let leafletMap: any = $state();
 	let markers = new Map<string, any>();
 	let mapInitializationStarted = $state(false);
-	let mapInitialized = $state(false);
 	let mapLoadError = $state(false);
 	let postInitInvalidateTimer: ReturnType<typeof setTimeout> | null = null;
 	let mobileViewportQuery: MediaQueryList | null = null;
@@ -119,7 +137,7 @@
 
 	$effect(() => {
 		const target = appState.mapTarget;
-		if (target && leafletMap) {
+		if (target && leafletMap && (mapExpanded || !mobileViewportQuery?.matches)) {
 			appState.mapTarget = null;
 			if (target.lat != null && target.lng != null) {
 				focusOnRestaurant(target.slug, target.lat, target.lng);
@@ -419,7 +437,12 @@
 			if (appState.selectedRestaurantSlug === current.slug) {
 				appState.selectedRestaurantSlug = null;
 			} else {
+				const bounds = phoneMap ? readBounds() : null;
+				onPinSelect?.(current.slug);
 				appState.selectedRestaurantSlug = current.slug;
+				if (bounds && !restaurantsInBounds([current], bounds).length && current.lat != null && current.lng != null) {
+					appState.mapTarget = { slug: current.slug, lat: current.lat, lng: current.lng };
+				}
 				appState.listScrollTarget = current.slug;
 			}
 		});
@@ -496,11 +519,13 @@
 		syncMarkers();
 	}
 
+	let phoneViewReady = false;
+
 	// A cold/opened mobile dialog needs bounds calculated after its full-size layout.
 	// Explicit list/search focus takes precedence over fitting the whole population.
 	$effect(() => {
 		const expanded = mapExpanded;
-		if (!mapInitialized || !leafletMap) return;
+		if (!mapInitialized || !leafletMap || (!expanded && mobileViewportQuery?.matches)) return;
 		let secondFrame: number | null = null;
 		const firstFrame = requestAnimationFrame(() => {
 			secondFrame = requestAnimationFrame(() => {
@@ -510,14 +535,19 @@
 					const focused = appState.mapTarget ?? mappedRestaurants.find(
 						(r) => r.slug === appState.selectedRestaurantSlug
 					);
-					if (focused?.lat != null && focused.lng != null) {
+					if (expanded && phoneViewReady && !appState.mapTarget) {
+						applyHighlight();
+					} else if (focused?.lat != null && focused.lng != null) {
 						focusOnRestaurant(focused.slug, focused.lat, focused.lng);
 					} else if (mappedRestaurants.length && (expanded || !mobileViewportQuery?.matches)) {
 						const corners = fitCorners(coordsForFitBounds(mappedRestaurants));
 						if (corners) leafletMap.fitBounds(L.latLngBounds(corners),
 							{ ...fitPadding(), maxZoom: 14, animate: false });
 					}
-					if (expanded) scheduleBoundsEmit();
+					if (expanded) {
+						phoneViewReady = true;
+						scheduleBoundsEmit();
+					} else if (!mobileViewportQuery?.matches) phoneViewReady = false;
 				});
 			});
 		});
@@ -587,7 +617,7 @@
 		let rafId: number | null = null;
 
 		const invalidate = () => {
-			leafletMap.invalidateSize({ animate: false });
+			if (mapContainer?.clientWidth && mapContainer.clientHeight) leafletMap.invalidateSize({ animate: false });
 		};
 
 		const scheduleInvalidate = () => {
@@ -622,7 +652,11 @@
 		}).addTo(leafletMap) : null;
 	});
 
-	async function jumpToCurrentLocation() {
+	export function zoomBy(amount: 1 | -1) {
+		leafletMap?.setZoom(leafletMap.getZoom() + amount, { animate: !reduceMotion() });
+	}
+
+	export async function jumpToCurrentLocation() {
 		if (!await requestUserLocation() || destroyed || !leafletMap) return;
 		const location = appState.userLocation;
 		if (location) leafletMap.setView([location.lat, location.lng], 14, { animate: !reduceMotion() });
@@ -676,7 +710,12 @@
 			appliedSlug = null;
 		}
 
-		if (!active || appliedSlug === active) return;
+		if (!active) return;
+		if (appliedSlug === active) {
+			if (phoneMap) markers.get(active)?.unbindTooltip();
+			else if (markers.get(active)?.getTooltip() == null) appliedSlug = null;
+			if (appliedSlug) return;
+		}
 
 		const next = markers.get(active);
 		if (!next) return;
@@ -687,6 +726,8 @@
 		const r = (next as any).restaurant as Restaurant;
 		next.setZIndexOffset(1000);
 		next.getElement()?.classList.add('is-active');
+		appliedSlug = active;
+		if (phoneMap) return;
 		next
 			.bindTooltip(tooltipHtml(r), {
 				permanent: true,
@@ -696,11 +737,15 @@
 			})
 			.openTooltip();
 		panTooltipIntoView(next.getTooltip(), active === appState.selectedRestaurantSlug);
-		appliedSlug = active;
 	}
 </script>
 
-<div class="map-panel">
+<div class="map-panel" class:phone-map={phoneMap !== undefined}
+	style:--map-base-height={phoneMap ? `${phoneMap.height}px` : undefined}
+	style:--map-base-width={phoneMap ? `${Math.ceil(phoneMap.width / phoneMap.minScale)}px` : undefined}
+	style:--map-scale={phoneMap?.scale}
+	style:--active-area-width={phoneMap ? `${phoneMap.width * phoneMap.scale}px` : undefined}
+>
 	<div
 		class="map-container"
 		bind:this={mapContainer}
@@ -718,7 +763,13 @@
 		<div class="map-loading" role="status">Loading map…</div>
 	{/if}
 
-	{#if mapInitialized}
+	{#if phoneMap && phoneMap.scale < 0.995}
+		<div class="area-fade" aria-hidden="true"></div>
+	{/if}
+	{#if mapInitialized && phoneMap}
+		<a class="phone-attribution" href="https://www.openstreetmap.org/copyright" title="OpenStreetMap map data attribution">© OpenStreetMap contributors</a>
+	{/if}
+	{#if mapInitialized && !phoneMap}
 		<button
 			class="locate-me-btn"
 			class:is-locating={appState.locating}
@@ -738,9 +789,9 @@
 				</svg>
 			{/if}
 		</button>
-		{#if appState.locationError}
-			<div class="location-error" role="alert">{appState.locationError}</div>
-		{/if}
+	{/if}
+	{#if mapInitialized && appState.locationError}
+		<div class="location-error" role="alert">{appState.locationError}</div>
 	{/if}
 
 	{#if appState.showUnmapped && unmappedCount > 0}
@@ -767,6 +818,44 @@
 		min-height: 0;
 		border-radius: 8px;
 		overflow: hidden;
+	}
+
+	.phone-map .map-container {
+		position: absolute;
+		top: 0;
+		left: 50%;
+		width: var(--map-base-width);
+		height: var(--map-base-height);
+		transform-origin: 50% 0;
+		transform: translateX(-50%) scale(var(--map-scale));
+		border-radius: 0;
+	}
+	.phone-map :global(.leaflet-control-container) { display: none; }
+	.phone-map :global(.rec-tooltip) { display: none; }
+	.area-fade {
+		position: absolute;
+		inset: 0 auto 0 50%;
+		width: var(--active-area-width);
+		transform: translateX(-50%);
+		box-shadow: 0 0 0 1600px rgb(250 245 231 / 48%);
+		filter: blur(8px);
+		pointer-events: none;
+	}
+	.phone-attribution {
+		position: absolute;
+		right: 0;
+		bottom: 0;
+		padding: 3px 8px;
+		background: #fffcf8;
+		color: #4b3b30;
+		font-size: 0.75rem;
+		text-decoration: none;
+		transition: background 160ms;
+	}
+	.phone-attribution:hover { background: #f4ebe0; text-decoration: underline; }
+	.phone-attribution:active { background: #eadbca; }
+	@media (prefers-reduced-motion: reduce) {
+		.phone-attribution { transition: none; }
 	}
 
 	.map-loading,

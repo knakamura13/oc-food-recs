@@ -52,7 +52,7 @@ function stubMatchMedia(narrow: boolean) {
     configurable: true,
     writable: true,
     value: (query: string) => ({
-      matches: query.includes("max-width: 369px") ? narrow : false,
+      matches: query.includes("max-width: 560px") ? narrow : false,
       media: query,
       onchange: null,
       addListener() {},
@@ -375,14 +375,14 @@ describe("SearchBar", () => {
     await waitFor(() => {
       expect(input).toHaveAttribute(
         "placeholder",
-        "Search restaurants or cities...",
+        "Search places",
       );
     });
   });
 
   it("reclaims empty-field padding when the keyboard shortcut is hidden", () => {
-    expect(searchBarSource).toContain("Search restaurants or cities...");
-    expect(searchBarSource).toContain("(max-width: 369px)");
+    expect(searchBarSource).toContain("Search places");
+    expect(searchBarSource).toContain("(max-width: 560px)");
     expect(searchBarSource).toMatch(
       /\.search-wrapper:not\(:has\(\.clear-btn\)\) input/,
     );

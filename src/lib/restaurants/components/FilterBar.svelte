@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Bookmark, ChevronDown, Map as MapIcon, Share2, LocateFixed, SlidersHorizontal, X } from 'lucide-svelte';
+	import { Bookmark, ChevronDown, ChevronLeft, ChevronRight, Map as MapIcon, Share2, LocateFixed, SlidersHorizontal, X } from 'lucide-svelte';
 	import type { Restaurant } from '$lib/restaurants/types';
 	import {
 		appState,
@@ -12,7 +12,7 @@
 	} from '$lib/restaurants/stores.svelte';
 	import { savedState } from '$lib/restaurants/saved-restaurants.svelte';
 	import { getPriorVisitMs } from '$lib/restaurants/visit-tracker';
-	import { onMount } from 'svelte';
+	import { onMount, tick } from 'svelte';
 	import type { Attachment } from 'svelte/attachments';
 	import { toast } from '$lib/toast';
 	import { trackEvent, type EventProps } from '$lib/events';
@@ -62,8 +62,34 @@
 	let filtersSheetOpen = $state(false);
 	let filtersSheetTrigger: HTMLButtonElement | null = null;
 
+	type FilterCategory = 'Cuisine' | 'City' | 'Distance' | 'Recency' | 'Subreddit' | 'More options';
+	let filterCategory = $state<FilterCategory | null>(null);
+	let facetSearch = $state('');
+	let categoryHeading = $state<HTMLHeadingElement>();
+
+	function openCategory(category: FilterCategory) {
+		filterCategory = category;
+		facetSearch = '';
+		void tick().then(() => categoryHeading?.focus());
+	}
+
+	function returnToCategories() {
+		const category = filterCategory;
+		filterCategory = null;
+		facetSearch = '';
+		void tick().then(() => {
+			filtersSheetEl?.querySelector<HTMLButtonElement>(`[data-category="${category}"]`)?.focus();
+		});
+	}
+
+	function matchingOptions(items: FacetItem[]) {
+		const query = facetSearch.trim().toLocaleLowerCase();
+		return query ? items.filter(({ name }) => name.toLocaleLowerCase().includes(query)) : items;
+	}
+
 	function openFiltersSheet(event: MouseEvent & { currentTarget: HTMLButtonElement }) {
 		filtersSheetTrigger = event.currentTarget;
+		filterCategory = null;
 		dismissOpenFilter();
 		filtersSheetOpen = true;
 		try {
@@ -135,7 +161,10 @@
 		appState.activeCuisines.length +
 			appState.activeCities.length +
 			appState.activeSubreddits.length +
-			(isCustomRecency ? 1 : 0)
+			(appState.freshnessCutoff === null ? 0 : 1) +
+			(appState.radiusMiles === null ? 0 : 1) +
+			(appState.showSavedOnly ? 1 : 0) +
+			(appState.showUnmapped ? 1 : 0)
 	);
 
 	function trackFilterApplied(kind: EventProps<'filter_applied'>['kind']) {
@@ -481,6 +510,7 @@
 	{@const empty = item.count === 0 && !active}
 	<button
 		class="dropdown-item"
+		title={empty ? 'No matching restaurants' : `${active ? 'Remove' : 'Select'} ${label}`}
 		class:active
 		class:empty
 		onclick={() => {
@@ -545,6 +575,111 @@
 	{/each}
 {/snippet}
 
+{#snippet distanceControls(disclosureId = 'location-disclosure')}
+		<button type="button" class="dropdown-trigger near-me"
+			class:has-active={appState.userLocation !== null}
+			disabled={appState.locating} aria-label="Near me" aria-describedby={disclosureId}
+			title="Sort by distance from your location" onclick={nearMe}>
+			<LocateFixed size={13} aria-hidden="true" />
+			{appState.locating ? 'Locating…' : 'Near me'}
+		</button>
+		{#if appState.userLocation}
+			<select class="dropdown-trigger radius-control" aria-label="Distance radius" title="Limit restaurants by distance"
+				value={appState.radiusMiles ?? ''}
+				onchange={event => { appState.radiusMiles = Number(event.currentTarget.value) || null; }}>
+				<option value="">Any distance</option>
+				{#each [1, 2, 5, 10, 25] as miles (miles)}
+					<option value={miles}>Within {miles} mi</option>
+				{/each}
+			</select>
+		{/if}
+{/snippet}
+
+{#snippet moreControls(inSheet = false)}
+		<!-- Saved — only once the user has bookmarked something (or the filter is on) -->
+		{#if savedCount > 0 || appState.showSavedOnly}
+			<button
+				class="dropdown-trigger mapped-only-toggle saved-toggle"
+				class:has-active={appState.showSavedOnly}
+				title="Show saved restaurants"
+				aria-pressed={appState.showSavedOnly}
+				aria-label={savedCount > 0 ? `Saved, ${savedCount}` : 'Saved'}
+				onclick={() => {
+					if (!appState.showSavedOnly) trackFilterApplied('saved');
+					appState.showSavedOnly = !appState.showSavedOnly;
+				}}
+			>
+				<Bookmark size={13} aria-hidden="true" />
+				<span class="saved-label">Saved</span>
+				{#if savedCount > 0}
+					<span class="badge">{savedCount}</span>
+				{/if}
+			</button>
+		{/if}
+
+		{#if unmappedCount > 0 || appState.showUnmapped}
+			<button
+				class="dropdown-trigger mapped-only-toggle unmapped-toggle"
+				class:has-active={appState.showUnmapped}
+				title="Include restaurants without map pins"
+				aria-pressed={appState.showUnmapped}
+				aria-label={appState.showUnmapped
+					? `Unmapped ${unmappedCount}, stop including in the list`
+					: `Unmapped ${unmappedCount}, include in the list`}
+				onclick={() => {
+					if (!appState.showUnmapped) trackFilterApplied('unmapped');
+					appState.showUnmapped = !appState.showUnmapped;
+				}}
+			>
+				{#if appState.showUnmapped}
+					<span aria-hidden="true">✓</span>
+				{/if}
+				{inSheet ? 'Include places without map pins' : 'Unmapped'}
+				{#if unmappedCount > 0}
+					<span class="badge">{unmappedCount}</span>
+				{/if}
+			</button>
+		{/if}
+
+		<button
+			class="dropdown-trigger share-btn"
+			title="Share view"
+			aria-label="Share view"
+			onclick={copyShareUrl}
+		>
+			<Share2 size={13} aria-hidden="true" />
+			<span class="action-label">Share</span>
+		</button>
+{/snippet}
+
+{#snippet newSinceControl()}
+		<!-- New-since — only when a prior visit exists and the data has comments newer than it -->
+		{#if isNewSinceVisit || (lastVisitMs !== null && dateExtent.max > lastVisitMs)}
+			<button
+				class="dropdown-trigger mapped-only-toggle"
+				class:has-active={isNewSinceVisit}
+				title="Show new recommendations since your last visit"
+				aria-pressed={isNewSinceVisit}
+				onclick={toggleNewSinceVisit}
+			>
+				{#if isNewSinceVisit}
+					<span aria-hidden="true">✓</span>
+				{/if}
+				New since last visit
+			</button>
+		{/if}
+{/snippet}
+
+{#snippet locationDisclosure(id: string, force: boolean)}
+	<p id={id} class="location-disclosure"
+		class:quiet={!force && (!(appState.userLocation || appState.locating || appState.locationError))}>
+		Near me uses your location for this session. <a href="/about#location-privacy">Location privacy</a>
+		{#if appState.userLocation || appState.locating}
+			<button type="button" onclick={forgetUserLocation}>Forget location</button>
+		{/if}
+	</p>
+	{/snippet}
+
 <nav class="filter-bar" aria-label="Restaurant filters">
 	<div
 		class="filter-row"
@@ -564,7 +699,8 @@
 			type="button"
 			class="dropdown-trigger filters-sheet-trigger"
 			class:has-active={activeFacetCount > 0}
-			aria-haspopup="dialog"
+			title="Choose restaurant filters"
+		aria-haspopup="dialog"
 			aria-expanded={filtersSheetOpen}
 			onclick={openFiltersSheet}
 		>
@@ -703,84 +839,13 @@
 		{/if}
 
 
-		<!-- New-since — only when a prior visit exists and the data has comments newer than it -->
-		{#if isNewSinceVisit || (lastVisitMs !== null && dateExtent.max > lastVisitMs)}
-			<button
-				class="dropdown-trigger mapped-only-toggle"
-				class:has-active={isNewSinceVisit}
-				aria-pressed={isNewSinceVisit}
-				onclick={toggleNewSinceVisit}
-			>
-				{#if isNewSinceVisit}
-					<span aria-hidden="true">✓</span>
-				{/if}
-				New since last visit
-			</button>
-		{/if}
+		{@render newSinceControl()}
 
 
 	</div>
 
 	<div class="filter-actions">
-		<button type="button" class="dropdown-trigger near-me"
-			class:has-active={appState.userLocation !== null}
-			disabled={appState.locating} aria-label="Near me" aria-describedby="location-disclosure"
-			onclick={nearMe}>
-			<LocateFixed size={13} aria-hidden="true" />
-			{appState.locating ? 'Locating…' : 'Near me'}
-		</button>
-		{#if appState.userLocation}
-			<select class="dropdown-trigger radius-control" aria-label="Distance radius"
-				value={appState.radiusMiles ?? ''}
-				onchange={event => { appState.radiusMiles = Number(event.currentTarget.value) || null; }}>
-				<option value="">Any distance</option>
-				{#each [1, 2, 5, 10, 25] as miles (miles)}
-					<option value={miles}>Within {miles} mi</option>
-				{/each}
-			</select>
-		{/if}
-		<!-- Saved — only once the user has bookmarked something (or the filter is on) -->
-		{#if savedCount > 0 || appState.showSavedOnly}
-			<button
-				class="dropdown-trigger mapped-only-toggle saved-toggle"
-				class:has-active={appState.showSavedOnly}
-				aria-pressed={appState.showSavedOnly}
-				aria-label={savedCount > 0 ? `Saved, ${savedCount}` : 'Saved'}
-				onclick={() => {
-					if (!appState.showSavedOnly) trackFilterApplied('saved');
-					appState.showSavedOnly = !appState.showSavedOnly;
-				}}
-			>
-				<Bookmark size={13} aria-hidden="true" />
-				<span class="saved-label">Saved</span>
-				{#if savedCount > 0}
-					<span class="badge">{savedCount}</span>
-				{/if}
-			</button>
-		{/if}
-
-		{#if unmappedCount > 0 || appState.showUnmapped}
-			<button
-				class="dropdown-trigger mapped-only-toggle unmapped-toggle"
-				class:has-active={appState.showUnmapped}
-				aria-pressed={appState.showUnmapped}
-				aria-label={appState.showUnmapped
-					? `Unmapped ${unmappedCount}, stop including in the list`
-					: `Unmapped ${unmappedCount}, include in the list`}
-				onclick={() => {
-					if (!appState.showUnmapped) trackFilterApplied('unmapped');
-					appState.showUnmapped = !appState.showUnmapped;
-				}}
-			>
-				{#if appState.showUnmapped}
-					<span aria-hidden="true">✓</span>
-				{/if}
-				Unmapped
-				{#if unmappedCount > 0}
-					<span class="badge">{unmappedCount}</span>
-				{/if}
-			</button>
-		{/if}
+		{@render distanceControls()}
 
 		{#if onMapToggle}
 			<button
@@ -797,25 +862,11 @@
 			</button>
 		{/if}
 
-		<button
-			class="dropdown-trigger share-btn"
-			title="Share view"
-			aria-label="Share view"
-			onclick={copyShareUrl}
-		>
-			<Share2 size={13} aria-hidden="true" />
-			<span class="action-label">Share</span>
-		</button>
+		{@render moreControls()}
 	</div>
 	</div>
 
-	<p id="location-disclosure" class="location-disclosure"
-		class:quiet={!(appState.userLocation || appState.locating || appState.locationError)}>
-		Near me uses your location for this session. <a href="/about#location-privacy">Location privacy</a>
-		{#if appState.userLocation || appState.locating}
-			<button type="button" onclick={forgetUserLocation}>Forget location</button>
-		{/if}
-	</p>
+	<div class="desktop-location-disclosure">{@render locationDisclosure('location-disclosure', false)}</div>
 	{#if appState.locationError}<p class="location-error" role="alert">{appState.locationError}</p>{/if}
 
 	<!-- Active filter pills — one dismissible chip per active constraint -->
@@ -885,6 +936,11 @@
 	<dialog
 		class="filters-sheet"
 		bind:this={filtersSheetEl}
+		oncancel={(event) => {
+			if (!filterCategory) return;
+			event.preventDefault();
+			returnToCategories();
+		}}
 		aria-labelledby="filters-sheet-title"
 		onclose={handleFiltersSheetClosed}
 		onclick={(event) => {
@@ -893,42 +949,69 @@
 	>
 		{#if filtersSheetOpen}
 			<header class="filters-sheet-header">
-				<h2 id="filters-sheet-title">Filters</h2>
-				{#if activeFacetCount > 0}
-					<button type="button" class="filters-sheet-reset" onclick={clearAllFilters}>Reset</button>
+				{#if filterCategory}
+					<button type="button" class="filters-sheet-close" title="Back to filter categories" aria-label="Back to filter categories" onclick={returnToCategories}>
+						<ChevronLeft size={20} aria-hidden="true" />
+					</button>
 				{/if}
-				<button type="button" class="filters-sheet-close" aria-label="Close filters" onclick={closeFiltersSheet}>
+				<h2 id="filters-sheet-title" bind:this={categoryHeading} tabindex="-1">{filterCategory ?? 'Filters'}</h2>
+				{#if hasActiveFilters}
+					<button type="button" class="filters-sheet-reset" title="Clear all filters" onclick={clearAllFilters}>Reset</button>
+				{/if}
+				<button type="button" class="filters-sheet-close" title="Close filters" aria-label="Close filters" onclick={closeFiltersSheet}>
 					<X size={20} aria-hidden="true" />
 				</button>
 			</header>
-			<div class="filters-sheet-body">
-				<section aria-labelledby="sheet-cuisine-title">
-					<h3 id="sheet-cuisine-title">Cuisine</h3>
-					<div class="sheet-options" role="listbox" aria-multiselectable="true" aria-label="Filter by cuisine">
-						{@render cuisineOptionList()}
-					</div>
-				</section>
-				<section aria-labelledby="sheet-city-title">
-					<h3 id="sheet-city-title">City</h3>
-					<div class="sheet-options" role="listbox" aria-multiselectable="true" aria-label="Filter by city">
-						{@render cityOptionList()}
-					</div>
-				</section>
-				<section aria-labelledby="sheet-recency-title">
-					<h3 id="sheet-recency-title">Recency</h3>
-					<RecencyHistogram mentions={histogramMentions} extent={dateExtent} onDone={() => {}} />
-				</section>
-				{#if showSubredditFilter}
-					<section aria-labelledby="sheet-subreddit-title">
-						<h3 id="sheet-subreddit-title">Subreddit</h3>
-						<div class="sheet-options" role="listbox" aria-multiselectable="true" aria-label="Filter by subreddit">
-							{@render subredditOptionList()}
-						</div>
-					</section>
-				{/if}
-			</div>
+			{#key filterCategory}
+				<div class="filters-sheet-body">
+					{#if !filterCategory}
+						{#each ([
+							['Cuisine', appState.activeCuisines.join(', ') || 'Any'],
+							['City', appState.activeCities.join(', ') || 'Any'],
+							['Distance', appState.radiusMiles === null ? 'Any' : `Within ${appState.radiusMiles} mi`],
+							['Recency', appState.freshnessCutoff === null ? 'Any' : `Since ${formatMonthYear(appState.freshnessCutoff)}`],
+							...(showSubredditFilter ? [['Subreddit', appState.activeSubreddits.join(', ') || 'Any']] : []),
+							['More options', '']
+						] as [FilterCategory, string][]) as [category, value] (category)}
+							<button class="filter-category" type="button" data-category={category}
+								title={`Open ${category.toLowerCase()}`} onclick={() => openCategory(category)}>
+								<span>{category}</span>
+								<span class="category-value">{value}</span>
+								<ChevronRight size={16} aria-hidden="true" />
+							</button>
+						{/each}
+					{:else if filterCategory === 'Distance'}
+						<div class="sheet-actions">{@render distanceControls('sheet-location-disclosure')}</div>
+						{@render locationDisclosure('sheet-location-disclosure', true)}
+						{#if appState.locationError}<p class="location-error" role="alert">{appState.locationError}</p>{/if}
+					{:else if filterCategory === 'More options'}
+						<div class="sheet-actions">{@render moreControls(true)}</div>
+					{:else if filterCategory === 'Recency'}
+						<RecencyHistogram mentions={histogramMentions} extent={dateExtent} onDone={() => {}} />
+						<div class="sheet-actions">{@render newSinceControl()}</div>
+					{:else}
+						{@const facet = filterCategory === 'Cuisine'
+							? { items: [...primaryCuisines, ...moreCuisines], active: appState.activeCuisines, toggle: toggleCuisine }
+							: filterCategory === 'City'
+								? { items: cityCounts, active: appState.activeCities, toggle: toggleCity }
+								: { items: subredditCounts, active: appState.activeSubreddits, toggle: toggleSubreddit }}
+						{@const options = matchingOptions(facet.items)}
+						<input class="facet-search" type="search" aria-label={`Find ${filterCategory.toLowerCase()}`}
+							placeholder={`Find ${filterCategory.toLowerCase()}`} title="Search filter options" bind:value={facetSearch} />
+						{#if options.length}
+							<div class="sheet-options" role="listbox" aria-multiselectable="true" aria-label={`Filter by ${filterCategory.toLowerCase()}`}>
+								{#each options as item (item.name)}
+									{@render facetOption(item, facet.active.includes(item.name), filterCategory === 'Subreddit' ? `r/${item.name}` : item.name, () => facet.toggle(item.name))}
+								{/each}
+							</div>
+						{:else}
+							<p>No matching options.</p>
+						{/if}
+					{/if}
+				</div>
+			{/key}
 			<footer class="filters-sheet-footer">
-				<button type="button" class="filters-sheet-apply" onclick={closeFiltersSheet}>
+				<button type="button" class="filters-sheet-apply" title="Return to restaurant results" onclick={closeFiltersSheet}>
 					{#if resultCount === undefined}Show results{:else}Show {resultCount.toLocaleString('en-US')} {resultCount === 1 ? 'place' : 'places'}{/if}
 				</button>
 			</footer>
@@ -971,6 +1054,47 @@
 />
 
 <style>
+	.filter-category {
+		display: flex;
+		align-items: center;
+		gap: 8px;
+		width: 100%;
+		min-height: 52px;
+		padding: 8px 12px;
+		border: 0;
+		border-radius: 8px;
+		background: transparent;
+		text-align: left;
+		color: #3e2c23;
+		font: inherit;
+		cursor: pointer;
+		transition: background 160ms, transform 160ms;
+	}
+	.filter-category + .filter-category { margin-top: 8px; }
+	.category-value { margin-left: auto; color: #695b51; font-size: 0.85rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+	.filter-category :global(svg) { flex-shrink: 0; }
+	.filter-category:hover, .filters-sheet-close:hover, .filters-sheet-reset:hover { background: #f4ebe0; }
+	.filter-category:active, .filters-sheet-close:active, .filters-sheet-reset:active { background: #eadbca; transform: scale(0.98); }
+	.filters-sheet-close, .filters-sheet-reset { border-radius: 8px; transition: background 160ms, transform 160ms; }
+	.facet-search { width: 100%; box-sizing: border-box; min-height: 44px; margin: 8px 0 12px; border: 1px solid #d8cec0; border-radius: 8px; padding: 0 12px; background: white; font: inherit; font-size: 16px; }
+	.sheet-actions { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0 12px; }
+	.sheet-actions .dropdown-trigger { min-height: 44px; }
+	.sheet-options .dropdown-item + .dropdown-item { margin-top: 8px; }
+	.filters-sheet-apply:hover { background: #a83107; }
+	.filters-sheet-apply:active { background: #852706; }
+	.filters-sheet-apply { transition: background 160ms; }
+	@media (max-width: 1023px) {
+		.filter-bar .filter-row { overflow: visible; mask-image: none; }
+		.filter-bar .filter-actions,
+		.filter-bar .filter-controls > :not(.filters-sheet-trigger),
+		.filter-bar .active-pills,
+		.filter-bar .desktop-location-disclosure,
+		.filter-bar > .location-error { display: none; }
+	}
+	@media (prefers-reduced-motion: reduce) {
+		.filter-category, .filters-sheet-close, .filters-sheet-reset, .filters-sheet-apply { transition: none; }
+	}
+
 	.location-disclosure { margin: 0.35rem 0 0; font-size: 0.75rem; color: #64594e; display: flex; flex-wrap: wrap; align-items: center; gap: 0 0.5rem; }
 	/* Before Near me is used the note stays in the accessibility tree (the button
 	   describes itself with it) but takes no space on phones. */
@@ -1488,19 +1612,6 @@
 		overflow-y: auto;
 		overscroll-behavior: contain;
 		padding: 0.5rem 1.25rem 1rem;
-	}
-
-	.filters-sheet-body section {
-		padding: 0.75rem 0;
-		border-bottom: 1px solid #ede6dc;
-	}
-
-	.filters-sheet-body h3 {
-		margin: 0 0 0.35rem;
-		font-size: 0.8rem;
-		letter-spacing: 0.04em;
-		text-transform: uppercase;
-		color: #5d4e37;
 	}
 
 	.sheet-options .dropdown-item {

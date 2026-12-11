@@ -196,8 +196,8 @@ test.describe('Mobile map interaction', () => {
 		await mapTrigger.focus();
 		await page.keyboard.press('Enter');
 
-		// The floating Map button gives way to the Close map button while the map is open.
-		await expect(mapTrigger).toBeHidden();
+		// The same control switches to List while the map is open.
+		await expect(mapTrigger).toHaveAccessibleName('List');
 		await expect(mapTrigger).toHaveAttribute('aria-expanded', 'true');
 		await expect(mapPane).toBeVisible();
 		await expect(mapPane).toHaveClass(/portal-expanded/);
@@ -225,9 +225,9 @@ test.describe('Mobile map interaction', () => {
 			await mapPane.evaluate((pane) => getComputedStyle(pane).overscrollBehavior)
 		).toMatch(/contain/);
 
-		const closeButton = page.locator('.map-close-btn');
+		const closeButton = page.getByRole('button', { name: 'List', exact: true });
 		await expect(closeButton).toBeFocused();
-		await expect(closeButton).toHaveAccessibleName('Close map');
+		await expect(closeButton).toHaveAccessibleName('List');
 		await expect(listPane).not.toHaveAttribute('inert', '');
 		await expect(page.locator('html')).toHaveClass(/mobile-map-expanded-lock/);
 
@@ -382,7 +382,7 @@ test.describe('Mobile map interaction', () => {
 		await showOnMap.click();
 
 		const mapPane = page.locator('#restaurant-map-panel');
-		const closeButton = page.locator('.map-close-btn');
+		const closeButton = page.getByRole('button', { name: 'List', exact: true });
 		await expect(mapPane).toBeVisible();
 		await expect(closeButton).toBeFocused();
 
@@ -461,9 +461,14 @@ test.describe('Mobile map interaction', () => {
 				await expect(mapPane).toBeVisible();
 				await expect(page.locator('html')).toHaveClass(/mobile-map-expanded-lock/);
 
-				expect(await mapPane.boundingBox()).toEqual({
-					x: 0, y: 0, width: viewport.width, height: viewport.height
-				});
+				const box = (await mapPane.boundingBox())!;
+				const toolbar = (await page.locator('.controls-bar').boundingBox())!;
+				const drawer = (await page.locator('.sheet-header').boundingBox())!;
+				expect(box.x).toBe(0);
+				expect(box.width).toBe(viewport.width);
+				expect(Math.abs(box.y - (toolbar.y + toolbar.height))).toBeLessThanOrEqual(1);
+				expect(Math.abs(box.y + box.height - drawer.y)).toBeLessThanOrEqual(1);
+				expect(box.y + box.height).toBeLessThan(viewport.height);
 			});
 		}
 	});
@@ -499,7 +504,7 @@ test.describe('Mobile map interaction', () => {
 
 		await page.locator('.mobile-map-trigger').click();
 		await expect(page.locator('#restaurant-map-panel')).toBeVisible();
-		await expect(page.locator('.map-close-btn')).toBeFocused();
+		await expect(page.getByRole('button', { name: 'List', exact: true })).toBeFocused();
 		await expect(backToTop).toHaveCount(0);
 		if (backToTopBox) {
 			const backToTopHit = await page.evaluate(
@@ -512,7 +517,7 @@ test.describe('Mobile map interaction', () => {
 			expect(backToTopHit).toBe(false);
 		}
 
-		await page.locator('.map-close-btn').click();
+		await page.getByRole('button', { name: 'List', exact: true }).click();
 		await expect(page.locator('#restaurant-map-panel')).toBeHidden();
 		await expect(backToTop).toBeVisible();
 		await expect.poll(() => listScroll.evaluate((element) => element.scrollTop)).toBeGreaterThan(300);
@@ -571,9 +576,9 @@ test.describe('Mobile map interaction', () => {
 		const mapTrigger = page.locator('.mobile-map-trigger');
 		await mapTrigger.click();
 		await expect(page.locator('.leaflet-container')).toBeVisible({ timeout: 30_000 });
-		// Opening moves focus to Close map; wait for that before closing so the two do not race.
-		await expect(page.locator('.map-close-btn')).toBeFocused();
-		await page.locator('.map-close-btn').click();
+		// Opening moves focus to List; wait for that before closing so the two do not race.
+		await expect(page.getByRole('button', { name: 'List', exact: true })).toBeFocused();
+		await page.getByRole('button', { name: 'List', exact: true }).click();
 
 		await expect(page.locator('#restaurant-map-panel')).toBeHidden();
 		await expect(mapTrigger).toBeFocused();
@@ -728,7 +733,7 @@ test.describe('Mobile map interaction', () => {
 		await expect(page.locator('.list-pane.sheet')).toBeVisible();
 		await expect(mapTrigger).toHaveAttribute('aria-expanded', 'true');
 		await expect(page.locator('html')).toHaveClass(/mobile-map-expanded-lock/);
-		await page.getByRole('button', { name: 'Close map', exact: true }).click();
+		await page.getByRole('button', { name: 'List', exact: true }).click();
 		await expect(mapTrigger).toBeVisible();
 		await expect(mapTrigger).toHaveAccessibleName('Open map');
 		await expect(mapTrigger).toHaveAttribute('aria-expanded', 'false');
@@ -747,7 +752,7 @@ test.describe('Mobile map interaction', () => {
 			.locator(`#${rowId}`)
 			.getByRole('button', { name: 'Show on map' });
 		await showOnMap.click();
-		await expect(page.locator('.map-close-btn')).toBeFocused();
+		await expect(page.getByRole('button', { name: 'List', exact: true })).toBeFocused();
 
 		await page.setViewportSize({ width: 1024, height: 768 });
 
