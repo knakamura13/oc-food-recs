@@ -31,7 +31,7 @@ test('scope survives accidental database geography and leaves branch sources ind
 	expect(await (await request.get('/sitemap.xml')).text()).not.toContain('/r/a-s-burgers<');
 	await page.goto('/?restaurant=a-s-burgers');
 	const filters = page.getByRole('button', { name: /^Filters/ });
-	const mobile = await filters.isVisible();
+	const mobile = await page.evaluate(() => matchMedia('(max-width: 1023px)').matches);
 	if (mobile) {
 		await filters.click();
 		await page.getByRole('button', { name: 'More options', exact: true }).click();
