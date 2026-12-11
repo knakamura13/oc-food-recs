@@ -25,7 +25,8 @@ jobs:
       - run: npm run test:pipeline
 
   e2e:
-    runs-on: ubuntu-latest
+    # The locked Playwright version supports Ubuntu 24.04.
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -59,7 +60,7 @@ jobs:
       - run: npm run test:e2e:ci
 
   public-pages:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -93,7 +94,7 @@ jobs:
       - run: npx playwright test tests/public-pages.spec.ts
 
   location-scope:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:18
