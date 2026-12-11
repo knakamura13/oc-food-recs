@@ -48,8 +48,11 @@ for (const width of phoneWidths) {
 		await page.setViewportSize({ width, height: 844 });
 		await page.goto('/');
 		await expect(page.locator('.row-toggle').first()).toBeVisible({ timeout: 30_000 });
+		await page.getByRole('button', { name: /^Filters/ }).click();
+		await page.getByRole('button', { name: 'Distance Any' }).click();
 		await page.getByRole('button', { name: 'Near me', exact: true }).click();
-		await expect(page.locator('.radius-control')).toBeVisible({ timeout: 15_000 });
+		await expect(page.getByRole('dialog').locator('.radius-control')).toBeVisible({ timeout: 15_000 });
+		await page.getByRole('button', { name: 'Close filters' }).click();
 		const tops = await page.locator('.filter-row button:visible, .filter-row select:visible').evaluateAll(
 			(els) => els
 				.filter((el) => !el.classList.contains('mobile-map-trigger'))

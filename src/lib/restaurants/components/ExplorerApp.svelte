@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { Map as MapIcon, X } from 'lucide-svelte';
+	import { ChevronUp, List, LoaderCircle, LocateFixed, Map as MapIcon, Minus, Plus } from 'lucide-svelte';
 	import { onMount, tick, untrack } from 'svelte';
 	import { replaceState } from '$app/navigation';
 	import type { Restaurant, SortKey, ThreadSummary } from '$lib/restaurants/types';
@@ -110,13 +110,20 @@
 	// Mirrors the short-phone @media block below: there the page scrolls, not `.list-scroll`.
 	const SHORT_PHONE_QUERY = '(max-width: 1023px) and (max-height: 720px)';
 	let shortPhone = $state(typeof window !== 'undefined' && window.matchMedia(SHORT_PHONE_QUERY).matches);
-	// Phones: the open map sits behind a draggable list sheet that snaps to three heights.
-	type SheetState = 'peek' | 'half' | 'full';
-	const SHEET_ORDER: SheetState[] = ['peek', 'half', 'full'];
-	/** A full sheet stops this far below the chips, leaving room for Close map and locate. */
-	const SHEET_FULL_GAP_PX = 76;
-	let sheetState = $state<SheetState>('peek');
-	let sheetDragPx = $state<number | null>(null);
+	const VIEW_BAR_HEIGHT = 64;
+	const DRAWER_HEADER_HEIGHT = 54;
+	let drawerOffset = $state(0);
+	let listOffset = 0;
+	let mapPreviewSlug = $state<string | null>(null);
+	let resultsScroller = $state<HTMLDivElement>();
+	let viewButton = $state<HTMLButtonElement>();
+	let viewBarHeight = $state(0);
+	let map: {
+		readBounds(): MapViewBounds | null;
+		zoomBy(amount: 1 | -1): void;
+		jumpToCurrentLocation(): Promise<void>;
+	} | undefined;
+	let mapInitialized = $state(false);
 	/** What the open map shows right now; the list follows it instead of a Search this area button. */
 	let mapBounds = $state<MapViewBounds | null>(null);
 	/**
@@ -134,7 +141,6 @@
 	let controlsHeight = $state(0);
 	let mapDesktopHovered = $state(false);
 	let mapOpener = $state<HTMLButtonElement | null>(null);
-	let mapCloseButton = $state<HTMLButtonElement | undefined>(undefined);
 	let mapPaneEl = $state<HTMLDialogElement | undefined>(undefined);
 	let appTrapEl = $state<HTMLDivElement | undefined>(undefined);
 	let controlsBarEl = $state<HTMLDivElement | undefined>(undefined);
@@ -269,20 +275,18 @@
 	function openMobileMap(opener: HTMLButtonElement) {
 		if (!isMobileViewport()) return;
 		skipNextMapFocus = false;
+		listOffset = resultsScroller?.scrollTop ?? 0;
 		rememberPhoneView('map');
 		trackEvent('map_opened');
 		mapOpener = opener;
 		snapMobileShellToTop();
-		sheetState = appState.selectedRestaurantSlug ? 'half' : 'peek';
-		sheetDragPx = null;
-		mapBounds = null;
+		drawerOffset = 0;
 		mapExpanded = true;
 	}
 
 	/**
-	 * Phones land on the map with the list in its sheet. Closing the map (Close map, Full list,
-	 * Escape) is the list-only state; the floating Map button brings the map back. A fresh load
-	 * opens the map again, and nothing is focused so the page does not announce itself.
+	 * Phones land on the map with the list in its drawer. The List button and Escape
+	 * switch to results for that area. A fresh map landing leaves focus in place.
 	 */
 	let skipNextMapFocus = false;
 	/** A visitor who chose the list stays on it for the tab's session, reloads included. */
@@ -313,173 +317,68 @@
 	function openMapOnLanding() {
 		if (!isMobileViewport() || prefersListView()) return;
 		skipNextMapFocus = true;
-		sheetState = appState.selectedRestaurantSlug ? 'half' : 'peek';
-		sheetDragPx = null;
-		mapBounds = null;
+		drawerOffset = 0;
 		mapExpanded = true;
 	}
 
 	function closeMobileMap({ focusDesktopMap = false }: { focusDesktopMap?: boolean } = {}) {
 		if (!mapExpanded && !mapPaneEl?.open) return;
 		// A map opened on landing has no opener; land on the Map button so focus is not dropped.
-		const opener = mapOpener ?? document.querySelector<HTMLButtonElement>('.mobile-map-trigger');
+		const opener = mapOpener ?? viewButton ?? null;
 		if (!focusDesktopMap) rememberPhoneView('list');
+		mapBounds = focusDesktopMap ? null : map?.readBounds() ?? mapBounds;
 		mapExpanded = false;
-		mapBounds = null;
 		mapOpener = null;
 		if (mapPaneEl?.open) {
 			mapPaneEl.close();
 		}
 		restoreMapFocus(opener, focusDesktopMap);
+		if (!focusDesktopMap) void tick().then(() => {
+			if (resultsScroller) resultsScroller.scrollTop = listOffset;
+		});
 	}
 
 	function handleMapDialogClose() {
 		if (!mapExpanded) return;
 		const opener = mapOpener;
+		mapBounds = map?.readBounds() ?? mapBounds;
 		mapExpanded = false;
 		mapOpener = null;
-		restoreMapFocus(opener, false);
+		restoreMapFocus(opener ?? viewButton ?? null, false);
 	}
 
-	function sheetHeights() {
-		const vh = viewportHeight || (typeof window !== 'undefined' ? window.innerHeight : 800);
-		// The chips are fixed over the map, so their bottom edge already includes the safe area.
-		const chipsBottom = controlsBarEl?.getBoundingClientRect().bottom || controlsHeight + 20;
-		// The floor is low on purpose: a landscape phone has little room, and a taller sheet
-		// would cover Close map and locate at full.
-		const full = Math.max(vh - chipsBottom - SHEET_FULL_GAP_PX, 150);
-		const half = Math.round(Math.min(vh * 0.55, Math.max(full - 60, 110)));
-		const peek = Math.round(Math.min(Math.max(vh * 0.32, 200), 300, Math.max(half - 60, 80)));
-		return { peek, half, full };
+	let appTrapTopInset = $state(0);
+	const mapSpace = $derived(Math.max(80, viewportHeight - appTrapTopInset - controlsHeight - (viewBarHeight || VIEW_BAR_HEIGHT)));
+	const peekHeight = $derived(Math.min(200, Math.round(mapSpace * 0.39)));
+	const mapAtPeek = $derived(mapSpace - peekHeight);
+	const mapMinimum = $derived(Math.min(mapAtPeek, Math.max(110, Math.round(mapSpace * 0.34))));
+	const drawerTravel = $derived(mapAtPeek - mapMinimum);
+	const drawerGap = $derived(Math.max(0, drawerTravel - drawerOffset));
+	const mapHeight = $derived(mapMinimum + drawerGap);
+	const phoneMap = $derived(mapExpanded && viewportWidth > 0 ? {
+		width: viewportWidth,
+		height: mapAtPeek,
+		minScale: mapMinimum / mapAtPeek,
+		scale: mapHeight / mapAtPeek
+	} : undefined);
+
+	function moveDrawer(expand: boolean) {
+		resultsScroller?.scrollTo({
+			top: expand ? drawerTravel : 0,
+			behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth'
+		});
 	}
 
-	const sheetHeightPx = $derived.by(() => {
-		void viewportHeight;
-		void controlsHeight;
-		return sheetDragPx ?? sheetHeights()[sheetState];
-	});
-
-	function setSheetState(next: SheetState) {
-		sheetState = next;
-		sheetDragPx = null;
-	}
-
-	function stepSheet(direction: 1 | -1) {
-		const index = SHEET_ORDER.indexOf(sheetState) + direction;
-		setSheetState(SHEET_ORDER[Math.min(Math.max(index, 0), SHEET_ORDER.length - 1)]);
-	}
-
-	let sheetDrag: {
-		startY: number;
-		startHeight: number;
-		/** Snap stops measured once per drag, so moves do not re-read layout. */
-		heights: Record<SheetState, number>;
-		moved: boolean;
-		lastY: number;
-		lastT: number;
-		velocity: number;
-	} | null = null;
-	let sheetSuppressClick = false;
-	/** A fling only counts if the finger was still moving this recently before release. */
-	const SHEET_FLING_MAX_IDLE_MS = 100;
-
-	/**
-	 * The pane starts a drag from its header, and from anywhere on it while collapsed (the rows
-	 * do not scroll then). Move and release are tracked on the window instead of capturing the
-	 * pointer, so a tap on a row still reaches the row and a fast mouse drag that leaves the
-	 * pane keeps working.
-	 */
-	function handleSheetPointerDown(event: PointerEvent) {
-		if (event.button > 0 || !(event.target instanceof Element)) return;
-		sheetSuppressClick = false;
-		if (sheetState !== 'peek' && !event.target.closest('.sheet-grabber, .sheet-summary')) return;
-		sheetDrag = {
-			startY: event.clientY,
-			startHeight: sheetHeightPx,
-			heights: sheetHeights(),
-			moved: false,
-			lastY: event.clientY,
-			lastT: event.timeStamp,
-			velocity: 0
-		};
-		window.addEventListener('pointermove', handleSheetPointerMove);
-		window.addEventListener('pointerup', handleSheetPointerEnd);
-		window.addEventListener('pointercancel', handleSheetPointerEnd);
-	}
-
-	function handleSheetPointerMove(event: PointerEvent) {
-		if (!sheetDrag) return;
-		const delta = sheetDrag.startY - event.clientY;
-		if (!sheetDrag.moved) {
-			if (Math.abs(delta) < 6) return;
-			sheetDrag.moved = true;
-		}
-		const dt = event.timeStamp - sheetDrag.lastT;
-		if (dt > 0) sheetDrag.velocity = (sheetDrag.lastY - event.clientY) / dt;
-		sheetDrag.lastY = event.clientY;
-		sheetDrag.lastT = event.timeStamp;
-		const { peek, full } = sheetDrag.heights;
-		sheetDragPx = Math.min(Math.max(sheetDrag.startHeight + delta, peek), full);
-	}
-
-	function handleSheetPointerEnd(event: PointerEvent) {
-		const drag = sheetDrag;
-		sheetDrag = null;
-		window.removeEventListener('pointermove', handleSheetPointerMove);
-		window.removeEventListener('pointerup', handleSheetPointerEnd);
-		window.removeEventListener('pointercancel', handleSheetPointerEnd);
-		if (!drag || !drag.moved) return;
-		// A drag can still end in a click on what was pressed (on touch, sometimes a task later);
-		// swallow that one click so release does not also cycle the sheet or open a row. The
-		// next press clears it.
-		sheetSuppressClick = true;
-		if (event.type === 'pointercancel') {
-			setSheetState(sheetState);
-			return;
-		}
-		const heights = drag.heights;
-		// Project forward a little so a flick lands on the next stop; a press that came to
-		// rest before release is not a flick.
-		const velocity = event.timeStamp - drag.lastT > SHEET_FLING_MAX_IDLE_MS ? 0 : drag.velocity;
-		const projected = (sheetDragPx ?? drag.startHeight) + velocity * 180;
-		let best: SheetState = 'peek';
-		for (const state of SHEET_ORDER) {
-			if (Math.abs(heights[state] - projected) < Math.abs(heights[best] - projected)) best = state;
-		}
-		setSheetState(best);
-	}
-
-	function handleSheetClickCapture(event: MouseEvent) {
-		// Keyboard activation (detail 0) never follows a drag.
-		if (!sheetSuppressClick || event.detail === 0) return;
-		sheetSuppressClick = false;
+	function handleDrawerKey(event: KeyboardEvent) {
+		if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
 		event.preventDefault();
-		event.stopPropagation();
+		moveDrawer(event.key === 'ArrowUp');
 	}
 
-	function handleSheetClick() {
-		if (sheetState === 'full') setSheetState('peek');
-		else stepSheet(1);
-	}
-
-	function handleSheetKeydown(event: KeyboardEvent) {
-		if (event.key === 'ArrowUp') {
-			event.preventDefault();
-			stepSheet(1);
-		} else if (event.key === 'ArrowDown') {
-			event.preventDefault();
-			stepSheet(-1);
-		}
-	}
-
-	// Tapping a pin selects its row; lift a collapsed sheet so the row is readable.
-	let lastSelectedSlug: string | null = null;
 	$effect(() => {
-		const slug = appState.selectedRestaurantSlug;
-		const expanded = mapExpanded;
-		const changed = slug !== lastSelectedSlug;
-		lastSelectedSlug = slug;
-		if (changed && slug && expanded && untrack(() => sheetState) === 'peek') setSheetState('half');
+		if (!mapExpanded || !resultsScroller) return;
+		resultsScroller.scrollTop = 0;
+		drawerOffset = 0;
 	});
 
 	function toggleMobileMap(opener: HTMLButtonElement) {
@@ -544,7 +443,7 @@
 		if (event.key !== 'Escape') return;
 		if (isMobileViewport()) {
 			// The map is no longer a modal dialog, so Escape no longer closes it natively.
-			if (!mapExpanded) return;
+			if (!mapExpanded || document.querySelector('dialog.filters-sheet[open]')) return;
 			const target = event.target;
 			if (target instanceof HTMLElement && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
 			if (document.querySelector('.dropdown-trigger[aria-expanded="true"]')) return;
@@ -581,7 +480,7 @@
 						if (document.activeElement instanceof HTMLElement && dialog.contains(document.activeElement)) {
 							document.activeElement.blur();
 						}
-					} else void tick().then(() => mapCloseButton?.focus());
+					} else void tick().then(() => viewButton?.focus({ preventScroll: true }));
 				}
 			} else if (dialog.open) {
 				dialog.close();
@@ -707,9 +606,12 @@
 		})
 	);
 
-	// Facet menus count what each option would return given every OTHER active filter.
+	// Facet counts follow the same geographic area as the results.
+	const facetBase = $derived(mapBounds
+		? restaurantsInBounds(baseRestaurants, mapBounds, { keepUnmapped: appState.showUnmapped })
+		: baseRestaurants);
 	const facetPopulations = $derived.by(() =>
-		filterPageFacetPopulations(baseRestaurants, pageFilterState, {
+		filterPageFacetPopulations(facetBase, pageFilterState, {
 			threadSubreddit,
 			dateExtent,
 			subredditSliceCache,
@@ -719,22 +621,17 @@
 
 	const restaurantsBeforeFreshness = $derived(pageFilterResult.beforeFreshness);
 	const filteredRestaurants = $derived(pageFilterResult.filtered);
-	// Map open on a phone: the list shows only what is in the visible map area. The map keeps
-	// every filtered pin and fits to the full filtered set, so the two never chase each other.
+	// The drawer and full List share the area selected on the map. Raising the drawer
+	// scales that area on screen without changing its geographic bounds.
 	const listRestaurants = $derived(
-		mapExpanded && mapBounds
+		mapBounds
 			? restaurantsInBounds(filteredRestaurants, mapBounds, { keepUnmapped: appState.showUnmapped })
 			: filteredRestaurants
 	);
-	// The list counts what shows above the sheet at its lowest stop. Using the live sheet height
-	// instead would make the list shrink whenever the visitor pulls the sheet up to read it.
-	const mapVisibleBand = $derived.by(() => {
-		void controlsHeight;
-		void viewportHeight;
-		const chipsBottom = controlsBarEl?.getBoundingClientRect().bottom ?? controlsHeight;
-		return { top: chipsBottom, bottom: (viewportHeight || window.innerHeight) - sheetHeights().peek };
-	});
-	const areaScoped = $derived(mapExpanded && mapBounds !== null);
+	const areaScoped = $derived(mapBounds !== null);
+	const areaSearchSlugs = $derived(mapBounds
+		? new Set(restaurantsInBounds(allRestaurants, mapBounds, { keepUnmapped: appState.showUnmapped }).map((restaurant) => restaurant.slug))
+		: null);
 	// Only body-only matches get the second-tier label; existing Fuse matches retain precedence.
 	const visibleCommentMatches = $derived.by(() => {
 		const nameRanks = searchRankBySlug(allRestaurants, debouncedSearchQuery);
@@ -743,8 +640,10 @@
 	});
 	const commentQuotes = $derived(Object.fromEntries(visibleCommentMatches.map((match) => [match.slug, match.quote])));
 
-	function fitBoundsForPopulation(filtered: Restaurant[], _all: Restaurant[]) {
-		return coordsForFitBounds(filtered);
+	function refitUnscopedMap() {
+		if (untrack(() => !mapExpanded && !mapBounds)) {
+			appState.fitBoundsTarget = coordsForFitBounds(filteredRestaurants);
+		}
 	}
 
 	// Trigger fitBounds when filters change
@@ -764,7 +663,7 @@
 			prevSavedOnly = savedKey;
 			prevRadius = radiusKey;
 
-			appState.fitBoundsTarget = fitBoundsForPopulation(filteredRestaurants, allRestaurants);
+			refitUnscopedMap();
 		}
 	});
 
@@ -781,7 +680,7 @@
 		}
 		clearTimeout(mapFreshnessTimer);
 		mapFreshnessTimer = setTimeout(() => {
-			appState.fitBoundsTarget = fitBoundsForPopulation(filteredRestaurants, allRestaurants);
+			refitUnscopedMap();
 		}, 250);
 		return () => clearTimeout(mapFreshnessTimer);
 	});
@@ -799,14 +698,14 @@
 			if (searchKey.length > 0) {
 				clearTimeout(mapSearchTimer);
 				mapSearchTimer = setTimeout(() => {
-					appState.fitBoundsTarget = fitBoundsForPopulation(filteredRestaurants, allRestaurants);
+					refitUnscopedMap();
 				}, 250);
 			}
 			return () => clearTimeout(mapSearchTimer);
 		}
 		clearTimeout(mapSearchTimer);
 		mapSearchTimer = setTimeout(() => {
-			appState.fitBoundsTarget = fitBoundsForPopulation(filteredRestaurants, allRestaurants);
+			refitUnscopedMap();
 		}, 250);
 		return () => clearTimeout(mapSearchTimer);
 	});
@@ -815,6 +714,7 @@
 		initSavedState();
 		viewportWidth = window.innerWidth;
 		viewportHeight = window.innerHeight;
+		appTrapTopInset = appTrapEl ? parseFloat(getComputedStyle(appTrapEl).paddingTop) || 0 : 0;
 		const shortPhoneQuery = window.matchMedia(SHORT_PHONE_QUERY);
 		const onShortPhoneChange = () => (shortPhone = shortPhoneQuery.matches);
 		onShortPhoneChange();
@@ -834,8 +734,10 @@
 			wasMobileViewport = nextIsMobile;
 			viewportWidth = nextWidth;
 			viewportHeight = window.innerHeight;
-			if (crossedToDesktop && mapExpanded) {
-				closeMobileMap({ focusDesktopMap: true });
+			appTrapTopInset = appTrapEl ? parseFloat(getComputedStyle(appTrapEl).paddingTop) || 0 : 0;
+			if (crossedToDesktop) {
+				if (mapExpanded) closeMobileMap({ focusDesktopMap: true });
+				mapBounds = null;
 			}
 			if (!wasMobileBefore && nextIsMobile && !mapExpanded && !prefersListView()) openMapOnLanding();
 			if (nextIsMobile) {
@@ -899,13 +801,14 @@
 {/snippet}
 
 <main>
-	<section class="hero-section">
+	<section class="hero-section" class:area-view={areaScoped}>
 		<Hero meta={data.dataset.meta} />
 	</section>
 
 	<div class="app-trap" bind:this={appTrapEl}>
 		<div class="controls-bar" class:over-map={mapExpanded} bind:this={controlsBarEl} bind:clientHeight={controlsHeight}>
-			<SearchBar restaurants={allRestaurants} {cuisineNames} {cityNames}
+			<div class="phone-masthead"><span>OC Food Recs</span><small>Local Reddit recommendations</small></div>
+			<SearchBar phoneArea={mapExpanded || areaScoped} {areaSearchSlugs} restaurants={allRestaurants} {cuisineNames} {cityNames}
 				commentMatches={visibleCommentMatches} commentQuery={appState.searchQuery.trim()}
 				{commentSearchStatus} commentLimitReached={commentMatches.length >= 100} />
 			<FilterBar
@@ -914,10 +817,10 @@
 				cityFacetRestaurants={facetPopulations.city}
 				subredditFacetRestaurants={facetPopulations.subreddit}
 				{threadSubreddit}
-				restaurantsForHistogram={restaurantsBeforeFreshness}
+				restaurantsForHistogram={mapBounds ? restaurantsInBounds(restaurantsBeforeFreshness, mapBounds, { keepUnmapped: appState.showUnmapped }) : restaurantsBeforeFreshness}
 				{dateExtent}
 				unmappedCount={pageFilterResult.unmappedCount}
-				resultCount={filteredRestaurants.length}
+				resultCount={listRestaurants.length}
 			/>
 		</div>
 		<div class="content-area">
@@ -926,11 +829,10 @@
 				class:portal-expanded={mapExpanded}
 				class:desktop-expanded={mapDesktopHovered}
 				class:no-map-transition={suppressMapTransition}
-				class:sheet-dragging={sheetDragPx !== null}
 				id="restaurant-map-panel"
 				bind:this={mapPaneEl}
 				style:--controls-h={mapExpanded ? `${controlsHeight}px` : undefined}
-				style:--sheet-h={mapExpanded ? `${sheetHeightPx}px` : undefined}
+				style:--map-height={mapExpanded ? `${mapHeight}px` : undefined}
 				aria-label={mapExpanded && isMobileViewport() ? 'Restaurant map' : undefined}
 				aria-hidden={isMobileViewport() && !mapExpanded ? 'true' : undefined}
 				inert={isMobileViewport() && !mapExpanded ? true : undefined}
@@ -943,58 +845,59 @@
 						restaurants={filteredRestaurants}
 						{mapExpanded}
 						onBoundsChange={handleMapBoundsChange}
-						insets={mapExpanded ? { top: controlsHeight, bottom: sheetHeightPx } : undefined}
-						visibleBand={mapExpanded ? mapVisibleBand : undefined}
+						onPinSelect={(slug) => {
+							mapPreviewSlug = slug;
+							listOffset = 0;
+						}}
+						{phoneMap}
+						bind:this={map}
+						bind:mapInitialized
 					/>
 				</div>
-				{#if mapExpanded}
-					<button
-						class="map-close-btn"
-						bind:this={mapCloseButton}
-						style:top="calc(env(safe-area-inset-top, 0px) + {controlsHeight + 10}px)"
-						onclick={(event) => {
-							event.stopPropagation();
-							closeMobileMap();
-						}}
-						aria-label="Close map"
-					>
-						<X size={22} aria-hidden="true" />
-					</button>
-				{/if}
 			</dialog>
-			<!-- svelte-ignore a11y_no_static_element_interactions -- pointer shortcut; the grabber button below is the keyboard and screen-reader path -->
 			<div
 				class="list-pane"
 				class:sheet={mapExpanded}
-				class:sheet-peek={mapExpanded && sheetState === 'peek' && sheetDragPx === null}
-				class:sheet-dragging={sheetDragPx !== null}
-				style:height={mapExpanded ? `${sheetHeightPx}px` : undefined}
-				onpointerdown={mapExpanded ? handleSheetPointerDown : undefined}
-				ondragstart={(event) => event.preventDefault()}
-				onclickcapture={mapExpanded ? handleSheetClickCapture : undefined}
+				style:height={mapExpanded ? `${mapSpace - mapMinimum}px` : undefined}
+				style:--view-bar-h={`${viewBarHeight || VIEW_BAR_HEIGHT}px`}
+				style:--drawer-gap={`${drawerGap}px`}
 			>
-				{#if mapExpanded}
-					<!-- The name says what a tap does (peek and half expand, full collapses). No
-					     aria-expanded: three stops do not fit its yes/no, and at half it read
-					     "Expand list, expanded". -->
-					<button
-						type="button"
-						class="sheet-grabber"
-						aria-label={sheetState === 'full' ? 'Collapse list' : 'Expand list'}
-						onclick={handleSheetClick}
-						onkeydown={handleSheetKeydown}
-					>
-						<span class="sheet-handle" aria-hidden="true"></span>
-					</button>
-				{/if}
-				{#if mapExpanded}
+				{#snippet drawerHeader()}
 					<div class="sheet-header">
-						<p class="sheet-summary" aria-live="polite">{listRestaurants.length.toLocaleString('en-US')} {listRestaurants.length === 1 ? 'place' : 'places'} in this area</p>
-						<button type="button" class="sheet-full-list" onclick={() => closeMobileMap()}>Full list</button>
+						<button
+							type="button"
+							class="sheet-grabber"
+							aria-label={drawerGap > 1 ? 'Expand list' : 'Collapse list'}
+							title={drawerGap > 1 ? 'Expand restaurant list' : 'Collapse restaurant list'}
+							onclick={() => moveDrawer(drawerGap > 1)}
+							onkeydown={handleDrawerKey}
+						>
+							<ChevronUp size={16} aria-hidden="true" class={drawerGap <= 1 ? 'drawer-expanded' : ''} />
+							<span class="sheet-summary" aria-live="polite">{listRestaurants.length.toLocaleString('en-US')} {listRestaurants.length === 1 ? 'place' : 'places'} in this area</span>
+						</button>
+						{#if mapInitialized}
+							<div class="drawer-map-tools" role="group" aria-label="Map controls">
+								<button type="button" title="Zoom in" aria-label="Zoom in" onclick={() => map?.zoomBy(1)}><Plus size={17} aria-hidden="true" /></button>
+								<button type="button" title="Zoom out" aria-label="Zoom out" onclick={() => map?.zoomBy(-1)}><Minus size={17} aria-hidden="true" /></button>
+								<button type="button" title={appState.locating ? 'Getting your location…' : 'Jump to my location'} aria-label="Jump to my current location"
+									class="locate-me-btn" aria-busy={appState.locating} disabled={appState.locating} onclick={() => map?.jumpToCurrentLocation()}>
+									{#if appState.locating}<LoaderCircle size={17} class="spinner" aria-hidden="true" />
+									{:else}<LocateFixed size={17} aria-hidden="true" />{/if}
+								</button>
+							</div>
+						{/if}
 					</div>
-				{/if}
+				{/snippet}
 				<RestaurantList
 					restaurants={listRestaurants}
+					compact={viewportWidth > 0 && viewportWidth <= MOBILE_MAX_PX}
+					{areaScoped}
+					bind:mapPreviewSlug
+					drawer={mapExpanded ? drawerHeader : undefined}
+					drawerTravel={mapExpanded ? drawerTravel : 0}
+					drawerHeaderHeight={DRAWER_HEADER_HEIGHT}
+					bind:resultsScroller
+					onResultScroll={(offset) => { drawerOffset = offset; }}
 					emptyForMapArea={areaScoped && filteredRestaurants.length > 0}
 					revealOpenRow={revealOpenRowRequest}
 					windowScroll={shortPhone && !mapExpanded}
@@ -1012,21 +915,21 @@
 		<BackToTop />
 	{/if}
 
-	<!-- Phones: one obvious, labeled way into the map. Lives outside .app-trap so the
-	     trap's backdrop-filter cannot become its containing block. Stays mounted while the
-	     modal map is open (the top layer covers it) so focus can return to it on close. -->
-	<button
-		type="button"
-		class="map-fab mobile-map-trigger"
-		class:map-fab-hidden={mapExpanded}
-		aria-label={mapExpanded ? 'Close map' : 'Open map'}
-		aria-controls="restaurant-map-panel"
-		aria-expanded={mapExpanded}
-		onclick={(event) => toggleMobileMap(event.currentTarget)}
-	>
-		<MapIcon size={18} aria-hidden="true" />
-		<span aria-hidden="true">Map</span>
-	</button>
+	<div class="phone-view-bar" bind:clientHeight={viewBarHeight}>
+		<button
+			type="button"
+			class="mobile-map-trigger"
+			bind:this={viewButton}
+			aria-label={mapExpanded ? 'List' : 'Open map'}
+			title={mapExpanded ? 'See the list for this map area' : 'Open the map'}
+			aria-controls="restaurant-map-panel"
+			aria-expanded={mapExpanded}
+			onclick={(event) => toggleMobileMap(event.currentTarget)}
+		>
+			{#if mapExpanded}<List size={18} aria-hidden="true" />List
+			{:else}<MapIcon size={18} aria-hidden="true" />Map{/if}
+		</button>
+	</div>
 </main>
 
 <style>
@@ -1268,20 +1171,15 @@
 		.map-pane.portal-expanded {
 			display: block;
 			position: fixed;
-			inset: 0;
+			inset: calc(var(--controls-h) + env(safe-area-inset-top, 0px)) 0 auto;
+			height: var(--map-height);
 			margin: 0;
 			max-width: none;
 			max-height: none;
 			width: auto;
-			height: auto;
 			border-radius: 0;
-			border: none;
 			z-index: 1;
 			overflow: hidden;
-			overscroll-behavior: contain;
-		}
-
-		.map-pane.portal-expanded .map-interactive-layer {
 			overscroll-behavior: contain;
 		}
 
@@ -1292,201 +1190,100 @@
 			min-height: 0;
 		}
 
-		/* Map open: the list becomes a bottom sheet over the map. Its height is set inline
-		   (peek, half, full or mid-drag); the map keeps receiving touches above it. */
 		.list-pane.sheet {
 			position: fixed;
-			left: 0;
-			right: 0;
-			bottom: 0;
+			inset: auto 0 var(--view-bar-h);
 			z-index: 3;
-			background: #fff;
-			border-radius: 20px 20px 0 0;
-			box-shadow: 0 -4px 24px rgba(62, 44, 35, 0.22);
-			overflow: hidden;
-			padding-bottom: env(safe-area-inset-bottom, 0px);
-			box-sizing: border-box;
-			transition: height 0.25s ease;
-		}
-
-		.list-pane.sheet.sheet-dragging {
-			transition: none;
-		}
-
-		.list-pane.sheet :global(.restaurant-list) {
-			flex: 1;
-			height: auto;
-		}
-
-		/* The sheet header already counts the places in view; a second "N of 2,725 results"
-		   beside the sort buttons repeated it and announced every pan twice. The bottom
-		   padding that clears the floating Map button is moot while that button is hidden. */
-		.list-pane.sheet :global(.result-count) {
-			display: none;
-		}
-
-		.list-pane.sheet :global(.list-scroll) {
-			padding-bottom: 16px;
-		}
-
-		/* A collapsed sheet shows rows but does not scroll, so a swipe on it never fights the map.
-		   Sorting waits for half height so the first result fits. */
-		.list-pane.sheet-peek :global(.list-scroll) {
-			overflow-y: hidden;
-		}
-
-		/* Rows drag the sheet at peek, so the browser must not claim the vertical gesture. */
-		.list-pane.sheet-peek {
-			touch-action: none;
-		}
-
-		.list-pane.sheet-peek :global(.sort-bar) {
-			display: none;
-		}
-
-		/* Leaflet chrome stays reachable: zoom drops below the floating chips and the
-		   attribution (required by OpenStreetMap) rides on top of the sheet. */
-		.map-pane.portal-expanded :global(.leaflet-top) {
-			top: calc(var(--controls-h, 0px) + 10px);
-		}
-
-		/* Locate sits left of Close map on the same row, with its error underneath. */
-		.map-pane.portal-expanded :global(.locate-me-btn) {
-			top: calc(var(--controls-h, 0px) + 10px);
-		}
-
-		.map-pane.portal-expanded :global(.location-error) {
-			top: calc(var(--controls-h, 0px) + 62px);
-		}
-
-		/* The map layer is already inset by the bottom safe area, which the sheet's height
-		   includes; without subtracting it the attribution floated that far above the sheet.
-		   It follows the sheet's snap animation instead of jumping ahead of it. */
-		.map-pane.portal-expanded :global(.leaflet-bottom) {
-			bottom: calc(var(--sheet-h, 0px) - env(safe-area-inset-bottom, 0px));
-			transition: bottom 0.25s ease;
-		}
-
-		.map-pane.portal-expanded.sheet-dragging :global(.leaflet-bottom) {
-			transition: none;
-		}
-
-		@media (prefers-reduced-motion: reduce) {
-			.list-pane.sheet,
-			.map-pane.portal-expanded :global(.leaflet-bottom) {
-				transition: none;
-			}
-		}
-
-		.sheet-grabber {
-			flex: none;
-			display: flex;
-			align-items: center;
-			justify-content: center;
-			width: 100%;
-			height: 44px;
-			padding: 0;
-			border: none;
-			background: transparent;
-			cursor: grab;
-			touch-action: none;
+			clip-path: inset(var(--drawer-gap) 0 0);
 		}
 
 		.sheet-header {
-			flex: none;
+			height: 54px;
 			display: flex;
 			align-items: center;
 			justify-content: space-between;
 			gap: 8px;
-			margin-top: -8px;
-			padding: 0 8px 2px 20px;
+			padding: 4px 8px;
+			background: #fffcf8;
+			border-bottom: 1px solid #e4dbcf;
+			box-sizing: border-box;
 		}
 
-		.sheet-summary {
-			margin: 0;
-			touch-action: none;
-			font-size: 0.85rem;
-			font-weight: 600;
-			color: #5d4e37;
-		}
-
-		/* Reaches the whole list, the hero and the footer; closing the map is how a phone leaves
-		   the map-first landing. */
-		.sheet-full-list {
-			flex: none;
+		.sheet-grabber {
+			display: inline-flex;
+			align-items: center;
+			gap: 8px;
 			min-height: 44px;
-			padding: 0 12px;
-			border: none;
-			background: none;
+			padding: 0 8px;
+			border: 0;
+			border-radius: 8px;
+			background: transparent;
+			color: #5d4e37;
 			font: inherit;
 			font-size: 0.85rem;
 			font-weight: 600;
-			color: #c43700;
 			cursor: pointer;
+			transition: background 160ms, transform 160ms;
 		}
 
-		.sheet-handle {
-			width: 36px;
-			height: 5px;
-			border-radius: 3px;
-			background: #b9ad9e;
-		}
-
-		.sheet-grabber:focus-visible {
-			outline: 2px solid #c43700;
-			outline-offset: -4px;
-			border-radius: 20px 20px 0 0;
-		}
-
-		/* Search and filter chips float over the map instead of sitting in a bar above it. */
-		.controls-bar.over-map {
-			position: fixed;
-			top: env(safe-area-inset-top, 0px);
-			left: 0;
-			right: 0;
-			background: linear-gradient(to bottom, rgba(255, 255, 255, 0.92), rgba(255, 255, 255, 0));
-		}
-
-		.map-interactive-layer {
-			position: absolute;
-			inset: 0;
-			padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
-				env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px);
-			z-index: 1;
-			min-height: 0;
-			display: flex;
-			flex-direction: column;
-		}
-
-		.map-close-btn {
-			position: absolute;
-			top: max(12px, env(safe-area-inset-top, 0px));
-			right: max(12px, env(safe-area-inset-right, 0px));
+		.sheet-summary { line-height: 1.2; }
+		.drawer-map-tools { display: flex; gap: 8px; flex: none; }
+		.drawer-map-tools button {
+			display: grid;
+			place-items: center;
 			width: 44px;
 			height: 44px;
-			border-radius: 50%;
-			border: none;
-			background: rgba(255, 255, 255, 0.92);
+			border: 0;
+			border-radius: 8px;
+			background: transparent;
 			color: #3e2c23;
-			font-size: 1.4rem;
-			line-height: 1;
 			cursor: pointer;
-			z-index: 2;
+			transition: background 160ms, transform 160ms;
+		}
+		.drawer-map-tools button:hover { background: #f4ebe0; }
+		.drawer-map-tools button:active { background: #eadbca; transform: scale(0.97); }
+		.drawer-map-tools button:disabled { opacity: 0.55; cursor: default; }
+		@media (prefers-reduced-motion: no-preference) {
+			.drawer-map-tools :global(.spinner) { animation: locate-spin 800ms linear infinite; }
+		}
+		@keyframes locate-spin { to { transform: rotate(360deg); } }
+
+		.sheet-grabber:hover { background: #f4ebe0; }
+		.sheet-grabber:active { background: #eadbca; transform: scale(0.97); }
+		.sheet-grabber :global(svg) { transition: transform 160ms; }
+		.sheet-grabber :global(.drawer-expanded) { transform: rotate(180deg); }
+
+		.controls-bar.over-map {
+			position: fixed;
+			inset: env(safe-area-inset-top, 0px) 0 auto;
+			background: #fffcf8;
+		}
+
+		.hero-section.area-view { display: none; }
+		.phone-masthead {
 			display: flex;
+			align-items: baseline;
+			justify-content: space-between;
+			flex-wrap: wrap;
+			column-gap: 8px;
+			padding: 12px 16px 0;
+			color: #3e2c23;
+		}
+		.phone-masthead span { font: 1.3rem 'DM Serif Display', Georgia, serif; }
+		.phone-masthead small { font-size: 0.75rem; }
+
+		.controls-bar {
+			display: grid;
+			grid-template-columns: minmax(0, 1fr) auto;
 			align-items: center;
-			justify-content: center;
-			box-shadow: 0 2px 8px rgba(0, 0, 0, 0.2);
-			transition: background 0.15s, color 0.15s;
+			gap: 0 8px;
+			padding-right: 12px;
 		}
+		.phone-masthead { grid-column: 1 / -1; }
+		.controls-bar :global(.search-container) { min-width: 0; padding-right: 0; }
 
-		.map-close-btn:hover {
-			background: #fff0eb;
-			color: #ff4500;
-		}
-
-		.map-close-btn:active {
-			transform: scale(0.96);
-			background: #ffe4d6;
+		.map-interactive-layer {
+			height: 100%;
 		}
 
 		/* The modal fills the viewport; let it escape the shell's clipping. */
@@ -1498,49 +1295,52 @@
 		}
 	}
 
-	.map-fab {
-		display: none;
-	}
+	.phone-view-bar,
+	.phone-masthead { display: none; }
 
 	@media (max-width: 1023px) {
-		.map-fab {
+		.controls-bar .phone-masthead { display: flex; }
+		.phone-view-bar {
 			position: fixed;
-			left: 50%;
-			bottom: max(1rem, env(safe-area-inset-bottom, 0px));
-			transform: translateX(-50%);
+			inset: auto 0 0;
 			z-index: 1250;
+			display: grid;
+			place-items: center;
+			box-sizing: border-box;
+			height: calc(64px + env(safe-area-inset-bottom, 0px));
+			padding-bottom: env(safe-area-inset-bottom, 0px);
+			background: #fffcf8;
+			border-top: 1px solid #e4dbcf;
+		}
+		:global(.back-to-top) { z-index: 1251; }
+		.phone-view-bar button {
 			display: inline-flex;
 			align-items: center;
-			gap: 0.4rem;
-			min-height: 48px;
-			padding: 0 1.25rem;
-			border: none;
-			border-radius: 999px;
-			background: #c43700;
+			justify-content: center;
+			gap: 8px;
+			min-width: 100px;
+			min-height: 44px;
+			padding: 0 16px;
+			border: 0;
+			border-radius: 10px;
+			background: #573522;
 			color: #fffdf9;
-			font-family: inherit;
-			font-size: 0.95rem;
+			font: inherit;
 			font-weight: 600;
-			box-shadow: 0 4px 16px rgba(62, 44, 35, 0.32);
 			cursor: pointer;
+			transition: background 160ms, transform 160ms;
 		}
-
-		/* display, not visibility: a visibility transition leaves the opener unfocusable for a
-		   few frames after close, which broke returning focus to it. */
-		.map-fab.map-fab-hidden {
-			display: none;
+		.phone-view-bar button:hover { background: #6e4530; }
+		.phone-view-bar button:active { background: #422719; transform: scale(0.97); }
+		.list-pane.sheet { min-height: 0; }
+		.list-pane:not(.sheet) :global(.list-scroll) {
+			padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
 		}
-
-		.map-fab:active {
-			background: #a82f00;
-			transform: translateX(-50%) scale(0.97);
-		}
-	}
-
-	/* Hide mobile-only elements on desktop */
-	@media (min-width: 1024px) {
-		.map-close-btn {
-			display: none;
+		@media (prefers-reduced-motion: reduce) {
+			.phone-view-bar button,
+			.drawer-map-tools button,
+			.sheet-grabber,
+			.sheet-grabber :global(svg) { transition: none; }
 		}
 	}
 

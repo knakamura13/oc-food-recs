@@ -64,6 +64,14 @@
 		windowScroll?: boolean;
 		/** Rendered after the last row, inside the scroller, so it scrolls with the list. */
 		footer?: Snippet;
+		compact?: boolean;
+		mapPreviewSlug?: string | null;
+		areaScoped?: boolean;
+		drawer?: Snippet;
+		drawerTravel?: number;
+		drawerHeaderHeight?: number;
+		resultsScroller?: HTMLDivElement;
+		onResultScroll?: (offset: number) => void;
 	}
 
 	let {
@@ -75,7 +83,15 @@
 		emptyForMapArea = false,
 		revealOpenRow = 0,
 		windowScroll = false,
-		footer
+		footer,
+		compact = false,
+		mapPreviewSlug = $bindable(null),
+		areaScoped = false,
+		drawer,
+		drawerTravel = 0,
+		drawerHeaderHeight = 0,
+		resultsScroller = $bindable(),
+		onResultScroll
 	}: Props = $props();
 
 	let priorVisitMs = $state<number | null>(null);
@@ -173,11 +189,22 @@
 
 	// One plain sort over the filtered rows, keyed off app state (the single source of truth).
 	// Distance reads the coordinates once here rather than per comparison.
+	let pinnedSlug = $state<string | null>(null);
+	let previewSlug = $state<string | null>(null);
+	$effect(() => {
+		const slug = appState.selectedRestaurantSlug;
+		if (pinnedSlug !== slug) pinnedSlug = null;
+		if (previewSlug !== slug) previewSlug = null;
+	});
+
 	const sortedRows = $derived.by(() => {
 		const origin = appState.userLocation
 			? { lat: appState.userLocation.lat, lng: appState.userLocation.lng }
 			: null;
-		return sortRestaurants(restaurants, appState.sortKey, appState.sortDirection, origin);
+		const sorted = sortRestaurants(restaurants, appState.sortKey, appState.sortDirection, origin);
+		const index = drawer || (areaScoped && previewSlug) ? sorted.findIndex((r) => r.slug === pinnedSlug) : -1;
+		if (index > 0) sorted.unshift(...sorted.splice(index, 1));
+		return sorted;
 	});
 
 	function cycleSort(key: SortKey) {
@@ -186,7 +213,7 @@
 		appState.sortDirection = next.sortDirection;
 	}
 
-	let listScrollEl = $state<HTMLDivElement | undefined>();
+	const drawerInset = $derived(drawer ? drawerTravel + drawerHeaderHeight : 0);
 	type ListVirtualizer = Virtualizer<HTMLDivElement | Window, HTMLDivElement>;
 	type ListOptions = ListVirtualizer['options'];
 	let virtualizer = $state<ListVirtualizer | null>(null);
@@ -200,7 +227,7 @@
 
 	/** Where the list's top edge sits in the document, for window scrolling. */
 	function listTopInDocument() {
-		return (listScrollEl?.getBoundingClientRect().top ?? 0) + window.scrollY;
+		return (resultsScroller?.getBoundingClientRect().top ?? 0) + window.scrollY;
 	}
 
 	// Window mode: the virtualizer's offset is the part of the list scrolled above the viewport
@@ -241,14 +268,18 @@
 	// would silently fall back to the 72px estimate and overlap (worst on narrow
 	// viewports, where wrapped rows are 2-3x taller than the estimate).
 	$effect(() => {
-		if (!listScrollEl) return;
+		if (!resultsScroller) return;
 		const followWindow = windowScroll;
+		const inset = drawerInset;
+		const stickyHeight = drawer ? drawerHeaderHeight : 0;
 
 		const cleanup = untrack(() => {
 			const instance = new Virtualizer<HTMLDivElement | Window, HTMLDivElement>({
 				count: sortedRows.length,
-				getScrollElement: () => (followWindow ? window : (listScrollEl ?? null)),
-				estimateSize: () => 72,
+				getScrollElement: () => (followWindow ? window : (resultsScroller ?? null)),
+				estimateSize: () => 112,
+				paddingStart: inset,
+				scrollPaddingStart: stickyHeight,
 				overscan: 8,
 				scrollToFn: followWindow ? scrollListWindowTo : (elementScroll as ListOptions['scrollToFn']),
 				observeElementRect: followWindow
@@ -298,13 +329,13 @@
 	});
 
 	function remeasureList() {
-		if (!virtualizer || !listScrollEl) return;
+		if (!virtualizer || !resultsScroller) return;
 		// Re-read each mounted virtual row from the DOM (their attach only re-fires on
 		// index change). Deliberately NOT virtualizer.measure(): that clears the whole
 		// per-slug size cache, and unmounted rows would collapse back to the 72px
 		// estimate — mispositioning everything outside the viewport.
 		for (const item of virtualizer.getVirtualItems()) {
-			const el = listScrollEl.querySelector<HTMLDivElement>(
+			const el = resultsScroller.querySelector<HTMLDivElement>(
 				`.virtual-row[data-index="${item.index}"]`
 			);
 			if (el) virtualizer.measureElement(el);
@@ -322,6 +353,15 @@
 	$effect(() => {
 		const slug = appState.listScrollTarget;
 		if (!slug || !virtualizer) return;
+		if (drawer && resultsScroller) {
+			pinnedSlug = slug;
+			previewSlug = mapPreviewSlug === slug ? slug : null;
+			mapPreviewSlug = null;
+			appState.selectedRestaurantSlug = slug;
+			appState.listScrollTarget = null;
+			if (resultsScroller.scrollTop > drawerTravel) resultsScroller.scrollTop = drawerTravel;
+			return;
+		}
 		appState.selectedRestaurantSlug = slug;
 		appState.listScrollTarget = null;
 		const index = sortedRows.findIndex((r) => r.slug === slug);
@@ -372,6 +412,11 @@
 	}
 
 	function toggleRow(restaurant: Restaurant) {
+		if (previewSlug === restaurant.slug && appState.selectedRestaurantSlug === restaurant.slug) {
+			previewSlug = null;
+			scheduleRemeasure();
+			return;
+		}
 		const slug = restaurant.slug;
 		if (appState.selectedRestaurantSlug === slug) {
 			appState.selectedRestaurantSlug = null;
@@ -410,14 +455,14 @@
 	}
 
 	const bindListScroll: Attachment<HTMLDivElement> = (el) => {
-		listScrollEl = el;
+		resultsScroller = el;
 		if (consumeSkipToList()) {
 			void tick().then(() => {
-				if (listScrollEl === el) el.focus();
+				if (resultsScroller === el) el.focus();
 			});
 		}
 		return () => {
-			listScrollEl = undefined;
+			resultsScroller = undefined;
 		};
 	};
 
@@ -550,13 +595,29 @@
 	{/if}
 {/snippet}
 
-<div class="restaurant-list">
+<div class="restaurant-list" class:compact class:scroll-drawer={drawer !== undefined}>
+	{#if !drawer}
 	<div class="sort-bar" role="toolbar" aria-label="Sort options">
+		{#if compact}
+			<select aria-label="Sort restaurants" title="Change restaurant sort order" value={`${appState.sortKey}:${appState.sortDirection}`}
+				onchange={(event) => {
+					const [key, direction] = event.currentTarget.value.split(':') as [SortKey, 'asc' | 'desc'];
+					appState.sortKey = key;
+					appState.sortDirection = direction;
+				}}>
+				{#each visibleSortOptions as opt (opt.key)}
+					{#each ['asc', 'desc'] as direction (direction)}
+						<option value={`${opt.key}:${direction}`}>{sortButtonAccessibleName(opt.key, opt.label, true, direction === 'asc' ? 'asc' : 'desc').replace('Sorted by ', '')}</option>
+					{/each}
+				{/each}
+			</select>
+		{/if}
 		<span class="sort-label" id="sort-label">Sort by:</span>
 		{#each visibleSortOptions as opt (opt.key)}
 			<button
 				type="button"
 				class="sort-btn"
+				class:desktop-sort={compact}
 				class:active={(appState.sortKey === opt.key)}
 				onclick={() => cycleSort(opt.key)}
 				aria-pressed={(appState.sortKey === opt.key)}
@@ -574,7 +635,9 @@
 			</button>
 		{/each}
 		<span class="result-count" aria-live="polite">
-			{#if totalCount !== undefined && totalCount !== restaurants.length}
+			{#if areaScoped}
+				{restaurants.length.toLocaleString('en-US')} {restaurants.length === 1 ? 'place' : 'places'} in this area
+			{:else if totalCount !== undefined && totalCount !== restaurants.length}
 				{restaurants.length.toLocaleString('en-US')} of {totalCount.toLocaleString('en-US')}
 				<span class="result-count-noun">results</span>
 			{:else}
@@ -583,15 +646,22 @@
 			{/if}
 		</span>
 	</div>
+	{/if}
 
 	<div
 		class="list-scroll"
 		id="main-content"
 		tabindex="-1"
 		{@attach bindListScroll}
+		onscroll={drawer && onResultScroll ? (event) => onResultScroll(event.currentTarget.scrollTop) : undefined}
+		style:--drawer-header={drawer ? `${drawerHeaderHeight}px` : undefined}
 		role="region"
 		aria-label="Restaurant results"
 	>
+		{#if drawer}
+			<div style:height={`${drawerTravel}px`} aria-hidden="true"></div>
+			<div class="drawer-heading">{@render drawer()}</div>
+		{/if}
 		{#if sortedRows.length === 0}
 			<div class="empty-state">
 				{#if appState.showSavedOnly}
@@ -610,7 +680,7 @@
 				{:else if emptyForMapArea}
 					<span class="empty-icon" aria-hidden="true">&#x1F5FA;</span>
 					<p class="empty-title">Nothing in this map area</p>
-					<p class="empty-hint">Zoom out or move the map to see more places.</p>
+					<p class="empty-hint">Move or zoom out on the map to see more places.</p>
 				{:else}
 					<span class="empty-icon" aria-hidden="true">&#x1F50D;</span>
 					<p class="empty-title">No restaurants found</p>
@@ -620,32 +690,34 @@
 						class="empty-action"
 						onclick={() => clearExplorerFilters({ includeSearch: true })}
 					>
-						Clear filters
+						{appState.searchQuery.trim() ? 'Clear search and filters' : 'Clear filters'}
 					</button>
 				{/if}
 			</div>
 		{:else}
-			<div class="virtual-spacer" style:height="{totalSize}px">
+			<div class="virtual-spacer" style:height="{Math.max(0, totalSize - drawerInset)}px">
 				{#each virtualItems as virtualRow (virtualRow.key)}
 					{@const restaurant = sortedRows[virtualRow.index]}
 					{@const miles = distanceMiles(appState.userLocation, restaurant)}
 					{@const latest = latestMentionMs(restaurant)}
 					{#if restaurant}
 					{@const slug = restaurant.slug}
-					{@const isOpen = appState.selectedRestaurantSlug === slug}
+					{@const isPreview = previewSlug === slug && (drawer || areaScoped)}
+					{@const isOpen = appState.selectedRestaurantSlug === slug && !isPreview}
 					{@const people = restaurant.mention_count}
 					{@const threadTotal = restaurant.source_threads.length}
 					{@const strongest = Math.max(0, ...restaurant.mentions.map((m) => m.score))}
 
 					<div
 						class="virtual-row"
-						style:transform="translateY({virtualRow.start}px)"
+						style:transform="translateY({virtualRow.start - drawerInset}px)"
 						style:z-index={openStatTipSlug === slug ? 5 : undefined}
 						{@attach bindRowElement(virtualRow.index)}
 					>
 						<div
 							class="row"
 							class:expanded={isOpen}
+							class:previewed={Boolean(isPreview)}
 							class:hovered={appState.hoveredRestaurantSlug === slug}
 							id="restaurant-{slug}"
 							role="group"
@@ -663,6 +735,7 @@
 										onfocus={() => setHovered(restaurant)}
 										onblur={() => clearHovered(restaurant)}
 										aria-label={rowToggleLabel(restaurant)}
+										title={isOpen ? 'Collapse restaurant details' : 'Read restaurant details'}
 										aria-expanded={isOpen}
 										aria-controls={isOpen ? `drawer-${slug}` : undefined}
 									>
@@ -709,6 +782,7 @@
 									</a>
 								</h2>
 								<div class="row-stats">
+									{#if compact}<span class="compact-evidence">{people} {people === 1 ? 'person' : 'people'} mentioned it</span>{/if}
 									<span class="score-wrap">
 										<span class="stat score">
 											{Math.max(0, restaurant.aggregate_score)} <small>pts</small>
@@ -1040,6 +1114,57 @@
 />
 
 <style>
+	.scroll-drawer {
+		height: 100%;
+		min-height: 0;
+	}
+	.scroll-drawer .list-scroll {
+		scrollbar-width: none;
+		scroll-padding-top: var(--drawer-header);
+		overflow-anchor: none;
+	}
+	.scroll-drawer .drawer-heading {
+		position: sticky;
+		top: 0;
+		z-index: 6;
+	}
+	.scroll-drawer .virtual-spacer,
+	.scroll-drawer .empty-state {
+		min-height: calc(100% - var(--drawer-header));
+		background: #fffcf8;
+		box-sizing: border-box;
+	}
+	.compact .desktop-sort { display: none; }
+	.compact .sort-bar select {
+		min-height: 44px;
+		border: 1px solid #d8cec0;
+		border-radius: 8px;
+		background: #fffcf8;
+		color: #3e2c23;
+		padding: 0 8px;
+		cursor: pointer;
+		transition: background 160ms;
+	}
+	.compact .sort-bar select:hover { background: #f4ebe0; }
+	.compact .sort-bar select:active { background: #eadbca; }
+	.compact .row:not(.expanded) .row-street,
+	.compact .row:not(.expanded) .mention-age-tag,
+	.compact .row:not(.expanded) .dish-tag,
+	.compact .row:not(.expanded) .row-stats > :not(.compact-evidence),
+	.compact .row.expanded .compact-evidence { display: none; }
+	.compact .row:not(.expanded) .dish-teaser {
+		display: -webkit-box;
+		-webkit-box-orient: vertical;
+		-webkit-line-clamp: 2;
+		line-clamp: 2;
+		overflow: hidden;
+	}
+	.compact .row.previewed { background: #f9eee2; }
+	.compact .compact-evidence { color: #675849; font-size: 0.8rem; }
+	@media (prefers-reduced-motion: reduce) {
+		.compact .sort-bar select { transition: none; }
+	}
+
 	.restaurant-list {
 		display: flex;
 		flex-direction: column;
@@ -2075,6 +2200,7 @@
 			overflow: hidden;
 			-webkit-box-orient: vertical;
 			-webkit-line-clamp: 2;
+		line-clamp: 2;
 			line-clamp: 2;
 		}
 	}

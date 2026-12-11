@@ -135,16 +135,21 @@ describe("FilterBar", () => {
         ...extra,
       });
 
-    it("opens a dialog holding every facet and closes it with the apply button", async () => {
+    it("opens the category overview and returns from a searchable facet", async () => {
       const user = userEvent.setup();
       renderBar({ resultCount: 6 });
       await user.click(screen.getByRole("button", { name: /^filters/i }));
       const sheet = screen.getByRole("dialog", { name: "Filters" });
       expect(sheet).toBeInTheDocument();
-      for (const name of [/filter by cuisine/i, /filter by city/i]) {
-        expect(within(sheet).getByRole("listbox", { name })).toBeInTheDocument();
+      for (const category of ["Cuisine", "City", "Recency", "Distance"]) {
+        expect(within(sheet).getByRole("button", { name: `${category} Any` })).toBeInTheDocument();
       }
-      expect(within(sheet).getByRole("heading", { name: "Recency" })).toBeInTheDocument();
+      await user.click(within(sheet).getByRole("button", { name: "City Any" }));
+      expect(within(sheet).getByRole("listbox", { name: "Filter by city" })).toBeInTheDocument();
+      await user.type(within(sheet).getByRole("searchbox"), "no such city");
+      expect(within(sheet).queryAllByRole("option")).toHaveLength(0);
+      await user.click(within(sheet).getByRole("button", { name: "Back to filter categories" }));
+      expect(within(sheet).getByRole("button", { name: "City Any" })).toHaveFocus();
       await user.click(within(sheet).getByRole("button", { name: "Show 6 places" }));
       expect(screen.queryByRole("dialog", { name: "Filters" })).not.toBeInTheDocument();
     });
@@ -155,6 +160,7 @@ describe("FilterBar", () => {
       const trigger = screen.getByRole("button", { name: /^filters/i });
       await user.click(trigger);
       const sheet = screen.getByRole("dialog", { name: "Filters" });
+      await user.click(within(sheet).getByRole("button", { name: "Cuisine Any" }));
       await user.click(within(sheet).getByRole("option", { name: /mexican/i }));
       expect(appState.activeCuisines).toEqual(["Mexican"]);
       expect(trigger).toHaveTextContent("1");
